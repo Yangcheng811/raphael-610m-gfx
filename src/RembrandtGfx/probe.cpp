@@ -903,29 +903,58 @@ void ihSnapshot(const char *why) {
 	panicKeep("ih %s: cntl %x rptr %x wptr %x wb@%llx=%x;%s", why, cntl, rp, wp, wb, wbVal, k ? ent : " none");
 }
 
+void logGpuHealth(const char *why) {
+	uint32_t grbm = mmioRead(0x1260 + 0x0da4);
+	uint32_t rlcCntl = mmioRead(0xA000 + 0x4c00), rlcPg = mmioRead(0xA000 + 0x4c43), gpm = mmioRead(0xA000 + 0x4e6e);
+	uint32_t safe = mmioRead(0xA000 + 0x4ca0), smuSafe = mmioRead(0xA000 + 0x4c09);
+	uint32_t fault = mmioRead(0x1260 + 0x15c8), fHi = mmioRead(0x1260 + 0x15ca), fLo = mmioRead(0x1260 + 0x15c9);
+	uint32_t gb = mmioRead(0x1260 + 0x13de), sdmaGb = mmioRead(0x1260 + 0x001e);
+	uint32_t gl2c = mmioRead(0xA000 + 0x2e03), gl2a = mmioRead(0xA000 + 0x2e21);
+	LOG("gpuhlt %s: GRBM %x RLC %x PG %x GPM %x SAFE %x/%x FAULT %x@%x_%08x GB %x/%x GL2 %x/%x",
+	    why, grbm, rlcCntl, rlcPg, gpm, safe, smuSafe, fault, fHi, fLo, gb, sdmaGb, gl2c, gl2a);
+}
+
 // -rmbsubmitscan: same census, but user command buffers DO reach the GPU. User VMIDs get their page
 // tables only when the first Metal client (login window) starts, ~5 s after the first WindowServer
 // buffer, and the NVMe/xHCI die ~2 s later: so poll the user contexts every 50 ms for 90 s, scan a
 // VMID the moment its base changes, and rescan the live ones every second.
 void submitScanThread(void *, wait_result_t) {
+	bool doLapic = checkKernelArgument("-rmblapicscan");
 	IOSleep(300);
 	ptScan("+0.3 s after first submit");
 	mmhubDump("+0.3 s");
+	logGpuHealth("+0.3 s");
 	char irq[160];
 	gpuIrqState(irq, sizeof(irq));
 	LOG("irq: +0.3 s: %s", irq);
-	lapicDump("+0.3 s baseline");
+	if (doLapic)
+		lapicDump("+0.3 s baseline");
 	char tg[600];
 	pciIrqTargets(tg, sizeof(tg));
 	LOG("targets: gpu %s; %s", irq, tg);  // 10-25 15:40: all MSIs → APIC 0, vectors 71-78
 	ihSnapshot("+0.3 s");
+	diskLogSync(100);
 	uint64_t seen[16] {};
 	uint32_t lastRp = ~0U, lastWp = ~0U, stuck = 0, lapicDumps = 0, firstStuck = ~0U;
+	uint32_t lastFault = 0, lastPg = ~0u, lastGl2c = ~0u;
 	for (uint32_t tick = 0; tick < 1800; tick++) {
 		IOSleep(50);
+		uint32_t flt = mmioRead(0x1260 + 0x15c8);
+		if (flt && flt != 0xFFFFFFFF && flt != lastFault) {
+			lastFault = flt;
+			logGpuHealth("vmfault");
+			diskLogSync(50);
+		}
 		// Once a second: IH ring0 read/write pointers (does the GPU still post interrupts, does the
 		// driver still consume them) + the GPU's INTx/MSI state.
 		if (tick % 20 == 0) {
+			uint32_t pg = mmioRead(0xA000 + 0x4c43), gl2c = mmioRead(0xA000 + 0x2e03);
+			if (pg != lastPg || gl2c != lastGl2c) {
+				lastPg = pg;
+				lastGl2c = gl2c;
+				logGpuHealth("state-chg");
+				diskLogSync(50);
+			}
 			uint32_t rp = mmioRead(0x10A0 + 0x83), wp = mmioRead(0x10A0 + 0x84);
 			if (rp != lastRp && stuck >= 2)
 				panicKeep("irq: rptr moved %x -> %x (wptr %x) after %u s stuck", lastRp, rp, wp, stuck);
@@ -948,7 +977,8 @@ void submitScanThread(void *, wait_result_t) {
 			if (lapicDumps < 3 && firstStuck != ~0U && tick == firstStuck + lapicDumps * 100) {
 				static const char *const names[] {"stall+0", "stall+5s", "stall+10s"};
 				ihSnapshot(names[lapicDumps]);
-				lapicDump(names[lapicDumps], true);
+				if (doLapic)
+					lapicDump(names[lapicDumps], true);
 				// 10-25 16:40 t0 RESULT: a thread bound to cpu 0 never ran (2 s, still not at +5 s) → probe off.
 				lapicDumps++;
 			}
@@ -963,6 +993,8 @@ void submitScanThread(void *, wait_result_t) {
 					mmhubDump("gc vmid live");
 				}
 				ptScanVmid(v, !changed);
+				if (changed)
+					diskLogSync(50);
 			}
 		}
 	}
@@ -975,6 +1007,8 @@ uint64_t wrapAccelSubmitScan(uint64_t self, uint64_t desc) {
 		LOG("submitscan: user command buffer #%u (chan %llx)", submits, self);
 	if (submits == 1) {
 		ptScan("before first user command buffer");
+		logGpuHealth("before first submit");
+		diskLogSync(150);
 		thread_t t;
 		if (kernel_thread_start(submitScanThread, nullptr, &t) == KERN_SUCCESS)
 			thread_deallocate(t);

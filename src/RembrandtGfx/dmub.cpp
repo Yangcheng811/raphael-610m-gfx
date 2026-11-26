@@ -10,9 +10,45 @@
 #include <kern/thread.h>
 #include <Headers/kern_api.hpp>
 
-// VBIOSSMC mailbox (MP1_SMN_C2PMSG_67/83/91), as dcn31_smu_send_msg_with_param.
+// VBIOSSMC mailbox:
+//   - Raphael SMU 13.0.5 (dcn315_smu.c): SMN MP1_SMN_C2PMSG_3/37/38 (0x03b1050c / 0x03b10994 / 0x03b10998)
+//   - Rembrandt (dcn31_smu.c): direct MMIO MP1_SMN_C2PMSG_67/83/91 (0x16283 / 0x16293 / 0x1629b)
+namespace {
+uint32_t gVbiosLastArg;
+int gVbiosMode = -1;  // -1 unprobed, 0 unavailable, 1 Raphael SMN, 2 Rembrandt MMIO
+}
+
+uint32_t vbiosSmcLastArg() { return gVbiosLastArg; }
+
 uint32_t vbiosSmcSend(uint32_t msg, uint32_t param) {
+	constexpr uint32_t SmnMsg = 0x03b1050c, SmnArg = 0x03b10994, SmnResp = 0x03b10998;
 	constexpr uint32_t Msg = 0x16283, Arg = 0x16293, Resp = 0x1629b;
+	if (gVbiosMode < 0) {
+		uint32_t sr = smnRead(SmnResp), mr = mmioRead(Resp);
+		LOG("dmub: VBIOSSMC probe smn(0x03b10998)=%08x mmio(0x1629b)=%08x", sr, mr);
+		if (sr != 0 && sr != 0xffffffffu)
+			gVbiosMode = 1;
+		else if (mr != 0 && mr != 0xffffffffu)
+			gVbiosMode = 2;
+		else
+			gVbiosMode = 0;
+	}
+	if (gVbiosMode == 0) {
+		gVbiosLastArg = 0;
+		return 0;
+	}
+	if (gVbiosMode == 1) {
+		for (uint32_t t = 0; t < 1000 && smnRead(SmnResp) == 0; t++)
+			IODelay(10);
+		smnWrite(SmnResp, 0);
+		smnWrite(SmnArg, param);
+		smnWrite(SmnMsg, msg);
+		uint32_t r = 0;
+		for (uint32_t t = 0; t < 20000 && (r = smnRead(SmnResp)) == 0; t++)
+			IODelay(10);
+		gVbiosLastArg = smnRead(SmnArg);
+		return r;
+	}
 	for (uint32_t t = 0; t < 1000 && mmioRead(Resp) == 0; t++)
 		IODelay(10);
 	mmioWrite(Resp, 0);
@@ -21,6 +57,7 @@ uint32_t vbiosSmcSend(uint32_t msg, uint32_t param) {
 	uint32_t r = 0;
 	for (uint32_t t = 0; t < 20000 && (r = mmioRead(Resp)) == 0; t++)
 		IODelay(10);
+	gVbiosLastArg = mmioRead(Arg);
 	return r;
 }
 
@@ -157,11 +194,17 @@ void poll(void *, wait_result_t) {
 			}
 			IOSleep(5);
 			LOG("dmub: after 5 ms SCRATCH0 %x TIMER %x", mmioRead(DmcubScratch0), mmioRead(DmcubTimer));
+			diskLogSync(100);
 			if (!gKeepZstate) {
-				uint32_t r1 = vbiosSmcSend(0x16, 0);  // DisallowZstatesEntry
 				uint32_t r2 = vbiosSmcSend(0x12, 0);  // SetDisplayIdleOptimizations(0)
-				LOG("dmub: VBIOSSMC DisallowZstatesEntry resp %x, SetDisplayIdleOptimizations(0) resp %x, PHY %x", r1, r2,
-					phyPeek());
+				if (gVbiosMode == 1) {
+					LOG("dmub: VBIOSSMC Raphael SMN: skipped DisallowZstatesEntry(0x16), SetDisplayIdleOptimizations(0) resp %x, PHY %x",
+						r2, phyPeek());
+				} else {
+					uint32_t r1 = vbiosSmcSend(0x16, 0);  // DisallowZstatesEntry
+					LOG("dmub: VBIOSSMC DisallowZstatesEntry resp %x, SetDisplayIdleOptimizations(0) resp %x, PHY %x", r1, r2,
+						phyPeek());
+				}
 			}
 			if (!gNoClkVote) {
 				// VBIOSSMC SetHardMinDcfclkByFreq / SetMinDeepSleepDcfclk / SetDispclkFreq / SetDppclkFreq (MHz),
@@ -170,9 +213,14 @@ void poll(void *, wait_result_t) {
 					{0x7, 600, "HardMinDcfclk"}, {0x8, 400, "MinDeepSleepDcfclk"}, {0x4, 600, "Dispclk"},
 					{0x6, 600, "Dppclk"}, {0x9, 810, "PhyclkVoltage"}};
 				for (auto &v : Votes) {
+					if (gVbiosMode == 1 && v.msg == 0x9) {
+						LOG("dmub: VBIOSSMC Raphael SMN: skipped SetPhyclkVoltage(%u)", v.mhz);
+						continue;
+					}
 					uint32_t r = vbiosSmcSend(v.msg, v.mhz);
-					LOG("dmub: VBIOSSMC Set%s(%u) resp %x arg %u, PHY %x", v.name, v.mhz, r, mmioRead(0x16293), phyPeek());
+					LOG("dmub: VBIOSSMC Set%s(%u) resp %x arg %u, PHY %x", v.name, v.mhz, r, vbiosSmcLastArg(), phyPeek());
 				}
+				diskLogSync(100);
 			}
 		} else if (!want && !(cntl2 & 1) && released) {
 			// DAL reset the DMCUB (DCN 3.0 style): mirror it into CNTL2.

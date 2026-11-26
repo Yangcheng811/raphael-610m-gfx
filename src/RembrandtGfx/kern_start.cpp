@@ -140,6 +140,8 @@ static uint64_t wrap_psp_power_up_event(uint64_t psp, uint64_t b, uint64_t c, ui
 // sends a PPLIB message to the not-yet-present accelerator and panics. Wait for it instead.
 static mach_vm_address_t orgMessageAccelerator, orgDoesAcceleratorExist;
 static uint64_t wrapMessageAccelerator(void *ctrl, uint64_t type, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+	static bool gHwPoweredUp = false;
+	static bool gDeferred1b = false;
 	auto exists = reinterpret_cast<bool (*)(void *)>(orgDoesAcceleratorExist);
 	if (!exists(ctrl)) {
 		LOG("messageAccelerator(%llu): accelerator not attached yet, waiting", type);
@@ -147,16 +149,56 @@ static uint64_t wrapMessageAccelerator(void *ctrl, uint64_t type, uint64_t a, ui
 			IOSleep(100);
 		LOG("messageAccelerator(%llu): accelerator %s", type, exists(ctrl) ? "attached" : "still missing after 20 s");
 	}
+	LOG(">> messageAccelerator(%llu)", type);
+	diskLogSync(100);
+	if (type == 0x1b && !gHwPoweredUp) {
+		LOG("messageAccelerator(27): deferring until after powerUpHW (type 6)");
+		diskLogSync(100);
+		gDeferred1b = true;
+		return 0;
+	}
 	auto r = reinterpret_cast<Fn6>(orgMessageAccelerator)(reinterpret_cast<uint64_t>(ctrl), type, a, b, c, d);
-	if (r)
-		LOG("messageAccelerator(%llu) = %llx", type, r);
+	LOG("<< messageAccelerator(%llu) = %llx", type, r);
+	diskLogSync(100);
+	if (type == 6 && r == 0) {
+		gHwPoweredUp = true;
+		if (gDeferred1b) {
+			gDeferred1b = false;
+			LOG("messageAccelerator(6) ok -> replaying deferred type 27 (0x1b)");
+			diskLogSync(100);
+			auto r2 = reinterpret_cast<Fn6>(orgMessageAccelerator)(reinterpret_cast<uint64_t>(ctrl), 0x1b, 0, 0, 0, 0);
+			LOG("<< messageAccelerator(27 deferred) = %llx", r2);
+			diskLogSync(100);
+		}
+	}
 	return r;
 }
 
+#define SYNC_TRACE_HOOK(name)                                                                    \
+	static mach_vm_address_t org_##name;                                                         \
+	static uint64_t wrap_##name(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) { \
+		LOG(">> " #name "(%llx, %llx)", a, b);                                                   \
+		diskLogSync(100);                                                                        \
+		auto r = reinterpret_cast<Fn6>(org_##name)(a, b, c, d, e, f);                            \
+		LOG("<< " #name " = %llx", r);                                                           \
+		diskLogSync(100);                                                                        \
+		return r;                                                                                \
+	}
+
 TRACE_HOOK(CtrlStart)
 TRACE_HOOK(CtrlInitInternals)
-TRACE_HOOK(CtrlPowerUp)
-TRACE_HOOK(FbEnableController)
+SYNC_TRACE_HOOK(CtrlPowerUp)
+SYNC_TRACE_HOOK(FbEnableController)
+SYNC_TRACE_HOOK(isPoweredUp)
+SYNC_TRACE_HOOK(restoreBist)
+SYNC_TRACE_HOOK(saveBist)
+SYNC_TRACE_HOOK(setupBootWatermarks)
+SYNC_TRACE_HOOK(PpPowerUp)
+SYNC_TRACE_HOOK(DalPowerUp)
+SYNC_TRACE_HOOK(setupCursors)
+SYNC_TRACE_HOOK(setupLinks)
+SYNC_TRACE_HOOK(setupHdcp)
+SYNC_TRACE_HOOK(createAgdc)
 TRACE_HOOK(CreateCoreServices)
 TRACE_HOOK(WranglerStart)
 static mach_vm_address_t orgVendorAttr;
@@ -164,6 +206,23 @@ static uint64_t wrapVendorAttr(uint64_t self, uint64_t attr, uint64_t in, uint64
 	LOG(">> wrangler vendor_doDeviceAttribute(attr %llu)", attr & 0xFFFFFFFF);
 	auto r = reinterpret_cast<Fn6>(orgVendorAttr)(self, attr, in, inSize, out, args);
 	LOG("<< wrangler vendor_doDeviceAttribute(attr %llu) = %llx", attr & 0xFFFFFFFF, r);
+	return r;
+}
+
+// AppleGraphicsDevicePolicy::start() requires AGDCGPUCapability_t.numFramebuffers >= 2
+// (0x13d4e48e: cmpl $0x2, %eax; jb abort) and validates every IOFramebuffer* pointer.
+// Raphael 610M VBIOS only exposes 1 connector (eDP), so createFbStubs(1) causes AGDP to unload
+// without ever calling registerLinkControl (0x923) or setControllerEnabled(1) (0x2).
+// Ensure at least 2 real framebuffers (controller holds up to 6).
+static mach_vm_address_t orgCreateFbStubs;
+static uint64_t wrapCreateFbStubs(uint64_t self, uint64_t count, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+	uint8_t n = static_cast<uint8_t>(count & 0xFF);
+	if (n < 2 && !checkKernelArgument("-rmb1fb")) {
+		LOG("createFbStubs: bumping count %u -> 2 for AppleGraphicsDevicePolicy (>= 2 FBs required)", n);
+		count = 2;
+	}
+	auto r = reinterpret_cast<Fn6>(orgCreateFbStubs)(self, count, c, d, e, f);
+	LOG("createFbStubs(%u) = %llx", static_cast<unsigned>(count & 0xFF), r);
 	return r;
 }
 
@@ -477,6 +536,17 @@ static void processFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_add
 		{"__ZN34AMDRadeonX6000_AmdRadeonController19initializeInternalsEP9IOService", wrap_CtrlInitInternals, org_CtrlInitInternals},
 		{"__ZN34AMDRadeonX6000_AmdRadeonController7powerUpEv", wrap_CtrlPowerUp, org_CtrlPowerUp},
 		{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer16enableControllerEv", wrap_FbEnableController, org_FbEnableController},
+		{"__ZN39AMDRadeonX6000_AmdRadeonControllerNavi211isPoweredUpEv", wrap_isPoweredUp, org_isPoweredUp},
+		{"__ZN39AMDRadeonX6000_AmdRadeonControllerNavi229restoreBistTrainingParametersEv", wrap_restoreBist, org_restoreBist},
+		{"__ZN39AMDRadeonX6000_AmdRadeonControllerNavi226saveBistTrainingParametersEv", wrap_saveBist, org_saveBist},
+		{"__ZN39AMDRadeonX6000_AmdRadeonControllerNavi219setupBootWatermarksEv", wrap_setupBootWatermarks, org_setupBootWatermarks},
+		{"__ZN33AMDRadeonX6000_AmdPowerPlayHelper7powerUpEv", wrap_PpPowerUp, org_PpPowerUp},
+		{"__ZN27AMDRadeonX6000_AmdDalHelper7powerUpEv", wrap_DalPowerUp, org_DalPowerUp},
+		{"__ZN34AMDRadeonX6000_AmdRadeonController12setupCursorsEv", wrap_setupCursors, org_setupCursors},
+		{"__ZN34AMDRadeonX6000_AmdRadeonController10setupLinksEv", wrap_setupLinks, org_setupLinks},
+		{"__ZN34AMDRadeonX6000_AmdRadeonController17setupHdcpServicesEP10IOWorkLoop", wrap_setupHdcp, org_setupHdcp},
+		{"__ZN34AMDRadeonX6000_AmdRadeonController10createAgdcEv", wrap_createAgdc, org_createAgdc},
+		{"__ZN34AMDRadeonX6000_AmdRadeonController13createFbStubsEh", wrapCreateFbStubs, orgCreateFbStubs},
 		{"__ZN40AMDRadeonX6000_AmdRadeonControllerNavi2328createControllerCoreServicesEv", wrap_CreateCoreServices, org_CreateCoreServices},
 		{"__ZN29AMDRadeonX6000_AmdGpuWrangler5startEP9IOService", wrap_WranglerStart, org_WranglerStart},
 		{"__ZN31AMDRadeonX6000_AmdAsicInfoNavi218populateDeviceInfoEv", wrapPopulateDeviceInfo, orgPopulateDeviceInfo},
@@ -523,8 +593,84 @@ static uint64_t wrap_ttlSetDeviceCapabilityEntry(uint64_t ctx, uint64_t dev, uin
 // IP discovery entry (0x260 bytes): +0x0 hw id, +0x8 major, +0xC minor, +0x10 revision.
 static mach_vm_address_t org_get_hw_revision;
 static uint64_t wrap_get_hw_revision(uint64_t maj, uint64_t min, uint64_t rev, uint64_t d, uint64_t e, uint64_t f) {
-	LOG("get_hw_revision(%llu.%llu.%llu)", maj & 0xFFFF, min & 0xFFFF, rev & 0xFFFF);
-	return reinterpret_cast<Fn6>(org_get_hw_revision)(maj, min, rev, d, e, f);
+	uint64_t omaj = maj & 0xFFFF, omin = min & 0xFFFF, orev = rev & 0xFFFF;
+	uint64_t nmaj = omaj, nmin = omin, nrev = orev;
+	bool mapped = false;
+	if (omaj == 7 && omin == 3) {
+		// Raphael NBIO 7.3.0 -> Rembrandt NBIO 7.2.0 (proven to pass TlsSwInit)
+		nmaj = 7; nmin = 2; nrev = 0; mapped = true;
+	} else if (omaj == 13 && omin == 0 && orev == 10) {
+		// Raphael SMUIO 13.0.10 is unknown to _smuio_ip_create (accepts 13.0.1/13.0.6/13.0.7); map to Rembrandt SMUIO 13.0.1
+		uint32_t target = 1;
+		PE_parse_boot_argn("-rmb13a", &target, sizeof(target));
+		nmaj = 13; nmin = 0; nrev = target; mapped = true;
+	} else if (omaj == 2 && omin == 4 && orev == 0) {
+		// Raphael MMHUB 2.4.0 -> Rembrandt MMHUB 2.3.0
+		nmaj = 2; nmin = 3; nrev = 0; mapped = true;
+	} else if (omaj == 5 && omin == 2 && orev == 6) {
+		// Raphael SDMA 5.2.6 -> Rembrandt SDMA 5.2.3
+		nmaj = 5; nmin = 2; nrev = 3; mapped = true;
+	} else if (omaj == 10 && omin == 3 && orev == 6) {
+		// Raphael GC 10.3.6 -> Rembrandt GC 10.3.3
+		nmaj = 10; nmin = 3; nrev = 3; mapped = true;
+	} else if (omaj == 3 && omin == 1 && orev == 5) {
+		// Raphael DCN 3.1.5 -> Rembrandt DCN 3.1.2
+		nmaj = 3; nmin = 1; nrev = 2; mapped = true;
+	}
+	auto r = reinterpret_cast<Fn6>(org_get_hw_revision)(mapped ? nmaj : maj, mapped ? nmin : min, mapped ? nrev : rev, d, e, f);
+	if (mapped)
+		LOG("get_hw_revision(%llu.%llu.%llu) -> %llu.%llu.%llu = %llx", omaj, omin, orev, nmaj, nmin, nrev, r & 0xFFFFFFFF);
+	else
+		LOG("get_hw_revision(%llu.%llu.%llu) = %llx", omaj, omin, orev, r & 0xFFFFFFFF);
+	return r;
+}
+
+// Normalize Raphael IP Discovery entries returned to all SWIPs (GVM, GC, SDMA, VCN, DCN, etc.)
+// so HWLibs selects Rembrandt's matching SWIP handlers while preserving Raphael's real MMIO bases.
+static mach_vm_address_t org_IpiGetDiscoveryInfo;
+static uint64_t wrap_IpiGetDiscoveryInfo(uint64_t a, uint64_t clientId, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+	auto r = reinterpret_cast<Fn6>(org_IpiGetDiscoveryInfo)(a, clientId, c, d, e, f);
+	if (!r)
+		return 0;
+	auto base = reinterpret_cast<uint8_t *>(r);
+	uint32_t count = *reinterpret_cast<uint32_t *>(base);
+	if (count == 0 || count > 32)
+		return r;
+	for (uint32_t i = 0; i < count; i++) {
+		auto ip = reinterpret_cast<uint32_t *>(base + 4 + i * 0x260);
+		uint32_t hwid = ip[0], maj = ip[2], min = ip[3], rev = ip[4];
+		uint32_t nmaj = maj, nmin = min, nrev = rev;
+		bool mapped = false;
+		if (maj == 7 && min == 3) {
+			nmaj = 7; nmin = 2; nrev = 0; mapped = true;
+		} else if (maj == 13 && min == 0 && rev == 10) {
+			nmaj = 13; nmin = 0; nrev = 1; mapped = true;
+		} else if ((hwid == 0x1b || hwid == 0x1c) && maj == 2 && min == 4 && rev > 0) {
+			// Raphael MMHUB/ATHUB 2.4.1 -> Rembrandt 2.4.0 (HWLibs ATHUB table has 2.4.0, not 2.3.0)
+			nmaj = 2; nmin = 4; nrev = 0; mapped = true;
+		} else if (hwid == 0x46 && maj == 9 && min == 5) {
+			// Raphael UMC/MC 9.5.0 -> Rembrandt UMC 8.11.0 (HWLibs MC table has 8.11.0, not 9.5.0)
+			nmaj = 8; nmin = 11; nrev = 0; mapped = true;
+		} else if (maj == 10 && min == 3 && (rev == 6 || rev == 7)) {
+			nmaj = 10; nmin = 3; nrev = 3; mapped = true;
+		} else if (maj == 5 && min == 2 && rev == 6) {
+			nmaj = 5; nmin = 2; nrev = 3; mapped = true;
+		} else if (maj == 3 && min == 1 && rev == 5) {
+			nmaj = 3; nmin = 1; nrev = 2; mapped = true;
+		} else if (hwid == 0x0c && maj == 3 && min == 1 && rev == 2) {
+			// Raphael VCN 3.1.2 -> Rembrandt VCN 3.1.1
+			nmaj = 3; nmin = 1; nrev = 1; mapped = true;
+		}
+		if (mapped) {
+			ip[2] = nmaj; ip[3] = nmin; ip[4] = nrev;
+			LOG("ipi_disc[c=%llu #%u]: hwid=0x%x %u.%u.%u -> %u.%u.%u",
+				clientId & 0xFF, i, hwid, maj, min, rev, nmaj, nmin, nrev);
+		} else {
+			LOG("ipi_disc[c=%llu #%u]: hwid=0x%x %u.%u.%u",
+				clientId & 0xFF, i, hwid, maj, min, rev);
+		}
+	}
+	return r;
 }
 
 // HWLibs only implements PSP 3.1 and 11.0. Rembrandt's MP0 is 13.x; present it as Navi 23's
@@ -552,12 +698,13 @@ static uint64_t wrap_psp_asic_type_init(uint64_t psp, uint64_t info, uint64_t c,
 static mach_vm_address_t org_gc_get_hw_version;
 static uint64_t wrap_gc_get_hw_version(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
 	auto v = reinterpret_cast<Fn6>(org_gc_get_hw_version)(a, b, c, d, e, f) & 0xFFFFFFFF;
+	bool spoof = (v == 0xa0303 || v == 0xa0306 || v == 0xa0307);
 	static bool logged;
 	if (!logged) {
 		logged = true;
-		LOG("gc_get_hw_version: GC %llx%s", v, v == 0xa0303 ? ", presenting as 10.3.4" : "");
+		LOG("gc_get_hw_version: GC %llx%s", v, spoof ? ", presenting as 10.3.4" : "");
 	}
-	return v == 0xa0303 ? 0xa0304 : v;
+	return spoof ? 0xa0304 : v;
 }
 
 // PSP mailbox dump around KM ring creation (MP0 seg0 0x16000; C2PMSG_n = 0x40 + n).
@@ -687,6 +834,63 @@ static uint64_t wrap_gc_10_3_initialize_registers(uint64_t a, uint64_t b, uint64
 	return r;
 }
 
+static mach_vm_address_t org_gc_check_ucode_loaded;
+static uint64_t wrap_gc_check_ucode_loaded(uint64_t gc, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+	auto r = reinterpret_cast<Fn6>(org_gc_check_ucode_loaded)(gc, b, c, d, e, f);
+	if (gc) {
+		auto regStat = *reinterpret_cast<uint32_t *>(gc + 0xb38);
+		auto regBoot = *reinterpret_cast<uint32_t *>(gc + 0xb3c);
+		auto regCp   = *reinterpret_cast<uint32_t *>(gc + 0xb40);
+		LOG("gc_check_ucode_loaded = %llx: boot(reg %#x)=%08x rlc_stat(reg %#x)=%08x cp_stat(reg %#x)=%08x GRBM=%08x GRBM2=%08x SE0=%08x",
+			r & 0xFFFFFFFF, regBoot, mmioRead(regBoot), regStat, mmioRead(regStat), regCp, mmioRead(regCp),
+			mmioRead(0x1260 + 0x0da4), mmioRead(0x1260 + 0x0da2), mmioRead(0x1260 + 0x0da5));
+		LOG("gc_check_diag: RLC_CNTL=%08x RLC_PG=%08x ME_CNTL=%08x MEC_CNTL=%08x SDMA0=%08x IC(ME/CE/PFP/CPC)=%08x/%08x/%08x/%08x",
+			mmioRead(0xA000 + 0x4c00), mmioRead(0xA000 + 0x4c43), mmioRead(0x1260 + 0x0f56),
+			mmioRead(0x1260 + 0x0f55), mmioRead(0x1260 + 0x002a),
+			mmioRead(0xf840), mmioRead(0xf844), mmioRead(0xf848), mmioRead(0xf84c));
+		LOG("gc_check_cp: STALL1=%08x STALL2=%08x BUSY=%08x CPF=%08x DMA_CTL=%08x SRC=%08x_%08x DST=%08x_%08x CMD=%08x",
+			mmioRead(0x1260 + 0x0f3d), mmioRead(0x1260 + 0x0f3e), mmioRead(0x1260 + 0x0f3f), mmioRead(0x1260 + 0x0e27),
+			mmioRead(0xA000 + 0x2063), mmioRead(0xA000 + 0x2065), mmioRead(0xA000 + 0x2064),
+			mmioRead(0xA000 + 0x2067), mmioRead(0xA000 + 0x2066), mmioRead(0xA000 + 0x20e8));
+		LOG("gc_check_rlc: GPM_STAT=%08x GPM2=%08x INST=%08x SPP=%08x SMU_CMD=%08x SMU_MSG=%08x SMU_RSP=%08x SAFE=%08x SMU_SAFE=%08x",
+			mmioRead(0xA000 + 0x4e6e), mmioRead(0xA000 + 0x4e75), mmioRead(0xA000 + 0x4c1d), mmioRead(0xA000 + 0x4d1c),
+			mmioRead(0xA000 + 0x4ca9), mmioRead(0xA000 + 0x4c76), mmioRead(0xA000 + 0x4c07),
+			mmioRead(0xA000 + 0x4ca0), mmioRead(0xA000 + 0x4c09));
+		LOG("gc_check_vm: fault=%08x addr=%08x_%08x fb=%x..%x off=%x ctx0=%08x L2CTL=%08x L2ST=%08x FCTL=%08x L1TLB=%08x SYS=%x..%x AGP=%x..%x/%x",
+			mmioRead(0x1260 + 0x15c8), mmioRead(0x1260 + 0x15ca), mmioRead(0x1260 + 0x15c9),
+			mmioRead(0x1260 + 0x16fc), mmioRead(0x1260 + 0x16fd), mmioRead(0x1260 + 0x16e7),
+			mmioRead(0x1260 + 0x15fc), mmioRead(0x1260 + 0x15bc), mmioRead(0x1260 + 0x15bf),
+			mmioRead(0x1260 + 0x15c4), mmioRead(0x1260 + 0x1703),
+			mmioRead(0x1260 + 0x1701), mmioRead(0x1260 + 0x1702),
+			mmioRead(0x1260 + 0x16ff), mmioRead(0x1260 + 0x16fe), mmioRead(0x1260 + 0x1700));
+	}
+	return r;
+}
+
+// Linux gfxhub_v2_1_utcl2_harvest only runs for GC 10.3.1 & 10.3.3, NOT 10.3.6 (Raphael).
+// HWLibs' _vm_10_3_3_hw_init invokes _gc_10_3_1_initialize_utcl2_bypass_groups (writes 0x1260+0x16f8);
+// log its inputs and skip it on Raphael.
+static mach_vm_address_t org_gc_10_3_1_utcl2_bypass;
+static uint64_t wrap_gc_10_3_1_utcl2_bypass(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+	LOG("utcl2_bypass: skipped on Raphael (CC_SA_DIS=%08x USER_SA_DIS=%08x reg_16f8=%08x)",
+		mmioRead(0x1260 + 0x0fe9), mmioRead(0x1260 + 0x0fea), mmioRead(0x1260 + 0x16f8));
+	return 0;
+}
+
+// gvm_hw_init calls _gc_10_1_cp_dma_copy(ctx, dst, src, sz) BEFORE PSP loads GC/RLC firmware
+// to replicate the first 4KB default PTE across the 2MB GART page table. On Raphael PIO CP_DMA
+// hangs at CP_STAT=0x80404000; perform the VRAM->VRAM copy on CPU instead so GART PT is cleanly initialized!
+static mach_vm_address_t org_gc_10_1_cp_dma_copy;
+static uint64_t wrap_gc_10_1_cp_dma_copy(uint64_t, uint64_t dst, uint64_t src, uint64_t sz, uint64_t, uint64_t) {
+	uint64_t fbBase = static_cast<uint64_t>(mmioRead(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
+	bool ok = false;
+	if (dst >= fbBase && src >= fbBase)
+		ok = vramCopy(dst - fbBase, src - fbBase, sz);
+	LOG("gc_10_1_cp_dma_copy: cpu_copy=%d (dst=%llx src=%llx sz=%llx fb=%llx)",
+		ok ? 1 : 0, dst, src, sz, fbBase);
+	return 1;
+}
+
 static void processHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	KernelPatcher::RouteRequest requests[] {
 		{"_ttl_sw_init", wrap_ttl_sw_init, org_ttl_sw_init},
@@ -734,6 +938,10 @@ static void processHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_
 		{"_PEM_ExcuteEventChain", wrap_PEM_ExcuteEventChain},
 		{"_Phw_CommonDynamicState_ApplyClocksAdjustRules", wrap_ApplyClocksAdjustRules},
 		{"_get_hw_revision", wrap_get_hw_revision, org_get_hw_revision},
+		{"_IpiGetDiscoveryInfo", wrap_IpiGetDiscoveryInfo, org_IpiGetDiscoveryInfo},
+		{"_gc_check_ucode_loaded_10_1", wrap_gc_check_ucode_loaded, org_gc_check_ucode_loaded},
+		{"_gc_10_3_1_initialize_utcl2_bypass_groups", wrap_gc_10_3_1_utcl2_bypass, org_gc_10_3_1_utcl2_bypass},
+		{"_gc_10_1_cp_dma_copy", wrap_gc_10_1_cp_dma_copy, org_gc_10_1_cp_dma_copy},
 		{"_psp_asic_type_init", wrap_psp_asic_type_init, org_psp_asic_type_init},
 		{"_ttlSetDeviceCapabilityEntry", wrap_ttlSetDeviceCapabilityEntry, org_ttlSetDeviceCapabilityEntry},
 		{"_vm_10_1_get_uma_physical_fb_offset", wrap_get_uma_physical_fb_offset, org_get_uma_physical_fb_offset},
@@ -893,14 +1101,22 @@ static bool gDevidLogged, gRevisionLogged;
 // 24H32's TTL checks both device ID and PCI revision before software init. This RedmiBook
 // reports revision 02, absent from Navi 23's table; its c7 row has the same capability payload
 // as the other Navi 23 rows. Keep the existing identity consistent across config-read widths.
+static bool isTargetGpu(uint16_t devid) {
+	return devid == 0x164e || devid == 0x1681;
+}
+
 static uint32_t rembrandtPciRevision(void *dev, uint64_t off, uint32_t value) {
-	if (off != kIOPCIConfigRevisionID || (value & 0xFF) != 0x02)
+	if (off != kIOPCIConfigRevisionID)
 		return value;
 	auto read16 = reinterpret_cast<uint16_t (*)(void *, uint64_t)>(orgPciRead16);
-	if (read16(dev, kIOPCIConfigVendorID) != 0x1002 || read16(dev, kIOPCIConfigDeviceID) != 0x1681)
+	auto devid = read16(dev, kIOPCIConfigDeviceID);
+	if (read16(dev, kIOPCIConfigVendorID) != 0x1002 || !isTargetGpu(devid))
+		return value;
+	uint8_t rev = value & 0xFF;
+	if (rev == 0xC7)
 		return value;
 	if (!gRevisionLogged)
-		gRevisionLogged = true, LOG("pcidevid: PCI revision 02 -> c7");
+		gRevisionLogged = true, LOG("pcidevid: PCI revision %02x -> c7 (dev %04x)", rev, devid);
 	return (value & ~0xFFU) | 0xC7;
 }
 
@@ -911,9 +1127,9 @@ static uint8_t wrapPciRead8(void *dev, uint64_t off) {
 
 static uint16_t wrapPciRead16(void *dev, uint64_t off) {
 	auto v = FunctionCast(wrapPciRead16, orgPciRead16)(dev, off);
-	if (off == kIOPCIConfigDeviceID && v == 0x1681 && FunctionCast(wrapPciRead16, orgPciRead16)(dev, 0) == 0x1002) {
+	if (off == kIOPCIConfigDeviceID && isTargetGpu(v) && FunctionCast(wrapPciRead16, orgPciRead16)(dev, 0) == 0x1002) {
 		if (!gDevidLogged)
-			gDevidLogged = true, LOG("pcidevid: config read16 1681 -> 73ff");
+			gDevidLogged = true, LOG("pcidevid: config read16 %04x -> 73ff", v);
 		v = 0x73ff;
 	}
 	return rembrandtPciRevision(dev, off, v);
@@ -921,9 +1137,9 @@ static uint16_t wrapPciRead16(void *dev, uint64_t off) {
 
 static uint32_t wrapPciRead32(void *dev, uint64_t off) {
 	auto v = FunctionCast(wrapPciRead32, orgPciRead32)(dev, off);
-	if (off == kIOPCIConfigVendorID && v == 0x16811002) {
+	if (off == kIOPCIConfigVendorID && (v == 0x164e1002 || v == 0x16811002)) {
 		if (!gDevidLogged)
-			gDevidLogged = true, LOG("pcidevid: config read32 16811002 -> 73ff1002");
+			gDevidLogged = true, LOG("pcidevid: config read32 %08x -> 73ff1002", v);
 		v = 0x73ff1002;
 	}
 	return rembrandtPciRevision(dev, off, v);
@@ -984,6 +1200,6 @@ PluginConfiguration ADDPR(config) {
 	bootargDebug, arrsize(bootargDebug),
 	bootargBeta, arrsize(bootargBeta),
 	KernelVersion::BigSur,
-	KernelVersion::Sequoia,
+	KernelVersion::Tahoe,
 	pluginStart
 };

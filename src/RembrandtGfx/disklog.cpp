@@ -64,10 +64,13 @@ void diskLogThread(void *, wait_result_t) {
 	off_t off = 0;
 	int last = 0;
 	char *lastBuf = nullptr;
-	unsigned ticks = 0;
+	uint64_t nowNs = 0;
+	unsigned lastAlive10s = 0;
 	for (;;) {
+		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+		int waitTicks = gSleepPause ? 1 : (nowNs < 60000000000ULL ? 5 : 50);
 		// Sleep entry: every 10 ms, so the lines just before a hang reach the disk.
-		for (int i = 0; i < (gSleepPause ? 1 : 50) && gSyncReq == gSyncDone && !shuttingDown(); i++)
+		for (int i = 0; i < waitTicks && gSyncReq == gSyncDone && !shuttingDown(); i++)
 			IOSleep(10);
 		bool closing = shuttingDown();
 		if (closing && !vp)
@@ -79,8 +82,12 @@ void diskLogThread(void *, wait_result_t) {
 			continue;
 		}
 		// Heartbeat: if the file ends without one of these near its last line, the machine hung.
-		if (vp && ++ticks % 20 == 0)
-			printf("disklog: alive %u s\n", ticks / 2);
+		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+		unsigned alive10s = static_cast<unsigned>(nowNs / 10000000000ULL);
+		if (vp && alive10s > lastAlive10s) {
+			lastAlive10s = alive10s;
+			printf("disklog: alive %u s\n", alive10s * 10);
+		}
 		int x = mb->bufx;
 		gBusyAt = mach_absolute_time();
 		if (vp && mb->bufc != lastBuf) {
@@ -89,12 +96,10 @@ void diskLogThread(void *, wait_result_t) {
 			lastBuf = mb->bufc;
 		}
 		if (!vp) {
-			// No path lookups during the early root/cryptex mount switch (~1 s): a namei racing it
-			// panicked once ("Taking non-sleepable RW lock with preemption enabled", 10-30 13:15).
-			// msgbuf keeps the early lines, so opening later loses nothing.
-			uint64_t nowNs;
-			absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-			if (nowNs < 5000000000ULL) {
+			// No path lookups during the early root/cryptex mount switch: a namei racing it
+			// panics with "Taking non-sleepable RW lock with preemption enabled".
+			// msgbuf keeps the early lines, so opening at 12 s loses nothing.
+			if (nowNs < 12000000000ULL) {
 				gBusyAt = 0;
 				gSyncDone = req;
 				continue;

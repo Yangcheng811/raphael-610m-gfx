@@ -10,20 +10,37 @@
 
 namespace {
 
-// MP1 mailbox (Linux smu_v13_0_set_smu_mailbox_registers): MP1 seg0 0x16000 + C2PMSG_66/82/90.
+// MP1 mailbox:
+//   - SMU 13.0.5 (Raphael 610M, 0x164e): Linux smu_v13_0_5_ppt.c SMN mailbox:
+//       C2PMSG_2  (msg)  = 0x03b10508 (dword 0xec4142)
+//       C2PMSG_33 (resp) = 0x03b10984 (dword 0xec4261)
+//       C2PMSG_34 (arg)  = 0x03b10988 (dword 0xec4262)
+//   - SMU 13.0.1 (Rembrandt 680M, 0x1681): MP1 seg0 0x16000 + C2PMSG_66/82/90 (0x282/0x292/0x29a)
 constexpr uint32_t MP1Base = 0x16000;
-constexpr uint32_t RegMsg = MP1Base + 0x282, RegArg = MP1Base + 0x292, RegResp = MP1Base + 0x29a;
+uint32_t RegMsg = MP1Base + 0xeae142, RegArg = MP1Base + 0xeae262, RegResp = MP1Base + 0xeae261;
+bool gUseSmn = true;  // Raphael SMN mailbox accessed via PCIE_INDEX2/PCIE_DATA2
 
-enum : uint32_t {
-	PPSMC_MSG_TestMessage = 0x01,
-	PPSMC_MSG_GetSmuVersion = 0x02,
-	PPSMC_MSG_GfxDeviceDriverReset = 0x11,
-	PPSMC_MSG_DisallowGfxOff = 0x1A,
-};
+// Raphael SMU 13.0.5 message IDs (Linux smu_v13_0_5_ppsmc.h); updated if fallback to 13.0.1 triggers.
+uint32_t PPSMC_MSG_TestMessage = 0x01;
+uint32_t PPSMC_MSG_GetSmuVersion = 0x02;
+uint32_t PPSMC_MSG_DisableGfxOff = 0x04;
+uint32_t PPSMC_MSG_GfxDeviceDriverReset = 0x0A;
+uint32_t PPSMC_MSG_DisallowGfxOff = 0x17;
+
+static uint32_t smuRead(uint32_t reg) {
+	return gUseSmn ? smnRead(reg << 2) : mmioRead(reg);
+}
+
+static void smuWrite(uint32_t reg, uint32_t val) {
+	if (gUseSmn)
+		smnWrite(reg << 2, val);
+	else
+		mmioWrite(reg, val);
+}
 
 bool waitResp(uint32_t &resp, int ms = 1000) {
 	for (int i = 0; i < ms * 100; i++) {
-		resp = mmioRead(RegResp);
+		resp = smuRead(RegResp);
 		if (resp)
 			return true;
 		IODelay(10);
@@ -38,14 +55,14 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
 		LOG("smu: mailbox busy before msg %#x", msg);
 		return 0;
 	}
-	mmioWrite(RegResp, 0);
-	mmioWrite(RegArg, arg);
-	mmioWrite(RegMsg, msg);
+	smuWrite(RegResp, 0);
+	smuWrite(RegArg, arg);
+	smuWrite(RegMsg, msg);
 	if (!waitResp(resp, ms)) {
 		LOG("smu: msg %#x timed out after %d ms", msg, ms);
 		return 0;
 	}
-	arg = mmioRead(RegArg);
+	arg = smuRead(RegArg);
 	return resp;
 }
 
@@ -80,9 +97,31 @@ uint64_t smuSwInit(uint64_t in, uint64_t out, uint64_t, uint64_t, uint64_t, uint
 	}
 	*reinterpret_cast<void **>(o + 0x8) = gContext;
 
+	LOG("smu_sw_init: probe C2PMSG_33 smn(0x03b10984)=%08x mmio(0xec4261)=%08x direct(0x1629a)=%08x",
+		smnRead(RegResp << 2), mmioRead(RegResp), mmioRead(MP1Base + 0x29a));
+
 	uint32_t arg = 0;
+	gUseSmn = true;
 	auto resp = sendMsg(PPSMC_MSG_GetSmuVersion, arg);
-	LOG("smu_sw_init: PMFW version %u.%u.%u (resp %u)", (arg >> 16) & 0xFF, (arg >> 8) & 0xFF, arg & 0xFF, resp);
+	if (resp != 1) {
+		LOG("smu_sw_init: SMU 13.0.5 SMN (0x03b10508) resp %u, trying MM_INDEX", resp);
+		gUseSmn = false;
+		arg = 0;
+		resp = sendMsg(PPSMC_MSG_GetSmuVersion, arg);
+	}
+	if (resp != 1) {
+		LOG("smu_sw_init: SMU 13.0.5 MM_INDEX resp %u, trying 13.0.1 direct (282/292/29a)", resp);
+		gUseSmn = false;
+		RegMsg = MP1Base + 0x282;
+		RegArg = MP1Base + 0x292;
+		RegResp = MP1Base + 0x29a;
+		PPSMC_MSG_GfxDeviceDriverReset = 0x11;
+		PPSMC_MSG_DisallowGfxOff = 0x1A;
+		arg = 0;
+		resp = sendMsg(PPSMC_MSG_GetSmuVersion, arg);
+	}
+	LOG("smu_sw_init: PMFW version %u.%u.%u (resp %u, smn=%d, msg=%#x)",
+		(arg >> 16) & 0xFF, (arg >> 8) & 0xFF, arg & 0xFF, resp, gUseSmn ? 1 : 0, RegMsg);
 
 	// The APU keeps GC/SDMA/CP state across VM runs (and from the host driver): active HQDs, a wedged
 	// KIQ, latched errors. Reset the GFX engines the way Linux does on Rembrandt (yellow_carp_mode2_reset)
@@ -95,6 +134,11 @@ uint64_t smuSwInit(uint64_t in, uint64_t out, uint64_t, uint64_t, uint64_t, uint
 		haltGfxEngines("before MODE2");
 	if (checkKernelArgument("-rmbnomode2")) {  // experiment: rely on the previous run's exit MODE2
 		LOG("smu_sw_init: MODE2 skipped (-rmbnomode2)");
+		if (gUseSmn) {
+			arg = 0;
+			resp = sendMsg(PPSMC_MSG_DisallowGfxOff, arg, 1000);
+			LOG("smu_sw_init: DisallowGfxOff(0x%x) before gvm/psp -> resp %u arg %#x", PPSMC_MSG_DisallowGfxOff, resp, arg);
+		}
 		return 0;
 	}
 	arg = 2;  // SMU_RESET_MODE_2
@@ -109,7 +153,8 @@ uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_
 		return 1;
 	// Keep GFX powered while the PSP/RLC/GC bring-up below us pokes its registers.
 	uint32_t arg = 0;
-	LOG("smu_hw_init: DisallowGfxOff resp %u", sendMsg(PPSMC_MSG_DisallowGfxOff, arg));
+	auto resp = sendMsg(PPSMC_MSG_DisallowGfxOff, arg, 500);
+	LOG("smu_hw_init: DisallowGfxOff(0x%x) resp %u arg %#x", PPSMC_MSG_DisallowGfxOff, resp, arg);
 	applyGcGolden();
 	startGoldenGuard();
 	dmubPollerStart();
@@ -161,7 +206,7 @@ void smuExitReset(const char *tag) {
 	auto resp = sendMsg(PPSMC_MSG_GfxDeviceDriverReset, arg, 5000);
 	IOSleep(100);
 	LOG("%s: MODE2 reset resp %u; GRBM_STATUS %x MEC1 IP %x, SMU resp now %x", tag, resp,
-	    mmioRead(0x1260 + 0x0da4), mmioRead(0x1260 + 0x0f48), mmioRead(RegResp));
+	    mmioRead(0x1260 + 0x0da4), mmioRead(0x1260 + 0x0f48), smuRead(RegResp));
 }
 
 void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {

@@ -18,13 +18,13 @@ struct Golden { uint32_t reg, mask, value; };
 constexpr uint32_t GcSeg0 = 0x1260, GcSeg1 = 0xA000;
 const Golden kGoldenGc1033[] {
 	{GcSeg1 + 0x507c, 0xff7f0fff, 0x78000100},  // CGTT_SPI_CS_CLK_CTRL
-	{GcSeg1 + 0x2d90, 0x000000ff, 0x000000e4},  // CH_PIPE_STEER
+	{GcSeg1 + 0x2d90, 0x000000ff, 0x00000044},  // CH_PIPE_STEER (gc_10_3_6: 0x44, gc_10_3_3: 0xe4)
 	{GcSeg0 + 0x1f53, 0x0007ffff, 0x0000c200},  // CPF_GCR_CNTL
 	{GcSeg0 + 0x13ae, 0xffffffff, 0x00000280},  // DB_DEBUG3
 	{GcSeg0 + 0x13af, 0xffffffff, 0x00800000},  // DB_DEBUG4
-	{GcSeg0 + 0x13de, 0x0c1807ff, 0x00000242},  // GB_ADDR_CONFIG
+	{GcSeg0 + 0x13de, 0x0c1807ff, 0x00000042},  // GB_ADDR_CONFIG (gc_10_3_6: 0x42, gc_10_3_3: 0x242)
 	{GcSeg0 + 0x1580, 0x1ff1ffff, 0x00000500},  // GCR_GENERAL_CNTL
-	{GcSeg1 + 0x2d10, 0x000000ff, 0x000000e4},  // GL1_PIPE_STEER
+	{GcSeg1 + 0x2d10, 0x000000ff, 0x00000044},  // GL1_PIPE_STEER (gc_10_3_6: 0x44, gc_10_3_3: 0xe4)
 	{GcSeg1 + 0x2e25, 0x77777777, 0x32103210},  // GL2_PIPE_STEER_0
 	{GcSeg1 + 0x2e26, 0x77777777, 0x32103210},  // GL2_PIPE_STEER_1
 	{GcSeg1 + 0x2e21, 0xffffffff, 0xfffffff3},  // GL2A_ADDR_MATCH_MASK
@@ -94,6 +94,23 @@ static void guard(void *, wait_result_t) {
 		applyGcGolden();
 	}
 	LOG("golden guard: done, %u rewrites", hits);
+	uint32_t lateHits = 0;
+	for (;;) {
+		IOSleep(500);
+		if (!mmioAvailable())
+			continue;
+		uint32_t gl2c = mmioRead(GcSeg1 + 0x2e03);
+		uint32_t gb = mmioRead(GcSeg0 + 0x13de);
+		uint32_t sdma = mmioRead(GcSeg0 + 0x1e);
+		if (gl2c != 0xFFFFFFFF && (gl2c != 0xfffffff3 || (gb & 0x0c1807ff) != 0x00000042 || sdma != gb)) {
+			if (lateHits++ < 20)
+				LOG("golden guard late: GL2C %x GL2A %x GB_ADDR %x SDMA_GB %x UTCL1 %x GRBM %x",
+					gl2c, mmioRead(GcSeg1 + 0x2e21), gb, sdma,
+					mmioRead(GcSeg0 + 0x1588), mmioRead(GcSeg0 + 0xda4));
+			applyGcGolden();
+			diskLogSync(50);
+		}
+	}
 }
 
 void startGoldenGuard() {

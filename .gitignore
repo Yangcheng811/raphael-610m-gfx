@@ -1,12 +1,16 @@
 *.o
+*.d
 *.kext
 *.efi
 *.lib
 *.so
+.DS_Store
 fw/
 fw.tmp/
 build/
+out/
 roms/
 src/MacKernelSDK/
+src/Lilu/
 src/Lilu-1.7.2/
 efi/EFI/

@@ -28,6 +28,8 @@ using Fn6 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint6
 // GPU register aperture (BAR5, 512 KB), mapped on first use. Offsets are dword indices.
 uint32_t mmioRead(uint32_t reg);
 void mmioWrite(uint32_t reg, uint32_t value);
+uint32_t smnRead(uint32_t byteAddr);
+void smnWrite(uint32_t byteAddr, uint32_t value);
 void applyGcGolden();
 void haltGfxEngines(const char *why);
 void smuExitReset(const char *tag);
@@ -61,6 +63,7 @@ void dmubResetForLoad();
 void inboxReset();
 // VBIOSSMC (Rembrandt display SMU mailbox) message; returns the response, arg reg holds the granted value.
 uint32_t vbiosSmcSend(uint32_t msg, uint32_t param);
+uint32_t vbiosSmcLastArg();
 void edpPanelPowerLost();
 // System shutdown/sleep is coming: let DAL turn the eDP panel off for real (nullptr: stop).
 void edpAllowPowerOff(const char *why);
@@ -118,6 +121,8 @@ void eoi0Note(uint32_t reg, uint32_t val);
 uint64_t vramRead64(uint64_t off);
 // 32-bit write to CPU-visible VRAM (BAR0 window only).
 bool vramWrite32(uint64_t off, uint32_t value);
+// Copy inside CPU-visible VRAM (BAR0 window); returns true on success.
+bool vramCopy(uint64_t dstOff, uint64_t srcOff, uint64_t sz);
 
 // SMU 13.0.1 shim: replaces HWLibs' SMU SWIP entry points (sw_init/hw_init/hw_exit/sw_exit).
 void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);

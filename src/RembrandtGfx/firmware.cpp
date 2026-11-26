@@ -103,7 +103,9 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
 		LOG("shutdown: RembrandtGfx shutdown steps done");
 	return kIOReturnSuccess;
 }
+uint32_t gCapIdx;
 uint64_t wrapPspTmrInit(uint64_t psp, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+	gCapIdx = 0;
 	auto p = reinterpret_cast<uint8_t *>(psp);
 	LOG("fw: TOC %#x bytes -> %#x", *reinterpret_cast<uint32_t *>(p + 0x3580), FW_SIZE(toc));
 	*reinterpret_cast<const uint8_t **>(p + 0x3588) = fw_yc_toc;
@@ -163,6 +165,9 @@ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d, 
 // numbering; the PSP failure event tag is this type). Skip Navi 23-only images Rembrandt lacks.
 bool skipFwType(uint32_t type) {
 	switch (type) {
+		case 9:   // CP_MES (_mes_10_3_4_ucode — Navi 23 only, absent on Raphael)
+		case 10:  // MES_STACK (_mes_10_3_4_stack_data — Navi 23 only, absent on Raphael)
+		case 22:  // RLC_P (_gc_10_3_4_rlcp_ucode — Navi 23 only, absent on Raphael)
 		case 30:  // global tap delays (Navi 23 RLC v2.4 only)
 		case 31:  // SE0 tap delays
 		case 32:  // SE1 tap delays
@@ -172,13 +177,33 @@ bool skipFwType(uint32_t type) {
 	}
 }
 
+mach_vm_address_t orgPspCmdSubmit;
+uint64_t wrapPspCmdSubmit(uint64_t psp, uint64_t cmd, uint64_t resp, uint64_t d, uint64_t e, uint64_t f) {
+	auto c = reinterpret_cast<const uint32_t *>(cmd);
+	uint32_t cid = c ? c[0] : 0;
+	uint32_t a1 = c ? c[1] : 0, a2 = c ? c[2] : 0, a3 = c ? c[3] : 0, a4 = c ? c[4] : 0;
+	auto r = reinterpret_cast<Fn6>(orgPspCmdSubmit)(psp, cmd, resp, d, e, f);
+	uint32_t st = resp ? *reinterpret_cast<const uint32_t *>(resp) : 0;
+	LOG("psp_submit: cmd=%#x args=[%08x %08x %08x %08x] ret=%llx resp0=%#x C2PMSG_64=%08x",
+		cid, a1, a2, a3, a4, r & 0xFFFFFFFF, st, mmioRead(0x16080));
+	return r;
+}
+
 mach_vm_address_t orgCapCheck;
 uint64_t wrapCapCheck(uint64_t psp, uint64_t type, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
-	auto r = skipFwType(type & 0xFFFFFFFF) ? 0 : reinterpret_cast<Fn6>(orgCapCheck)(psp, type, c, d, e, f) & 0xFF;
-	if (r && (type & 0xFFFFFFFF) == 35)  // DMUB
+	uint32_t idx = gCapIdx++;
+	uint32_t t = type & 0xFFFFFFFF;
+	auto r = skipFwType(t) ? 0 : reinterpret_cast<Fn6>(orgCapCheck)(psp, type, c, d, e, f) & 0xFF;
+	if (r && t == 35)  // DMUB
 		dmubResetForLoad();
-	if (rmbVerbose())
-		LOG("fw: np_fw_load type %llu -> %s", type & 0xFFFFFFFF, r ? "load" : "skip");
+	if (r && t == 12 && psp) {
+		// type 12 (SDMA0) is the last loaded GC/SDMA fw since we skip Navi23-only type 9/10 (MES).
+		// Retarget psp+0x3590 (AutoLoadFwIndex) to this index so GFX_CMD_ID_AUTOLOAD_RLC (0x0d) fires!
+		auto &autoIdx = *reinterpret_cast<uint32_t *>(psp + 0x3590);
+		LOG("fw: retarget AutoLoadFwIndex %u -> %u (at type 12 SDMA0)", autoIdx, idx);
+		autoIdx = idx;
+	}
+	LOG("fw: np_fw_load[%u] type %u -> %s", idx, t, r ? "load" : "skip");
 	return r;
 }
 
@@ -202,6 +227,7 @@ uint64_t wrapDcn31FwConstraint(uint64_t ver, uint64_t dmcub, uint64_t list, uint
 
 void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	const Substitution subs[] {
+		{"_sdma_5_2_4_ucode", fw_yc_sdma, FW_SIZE(sdma)},
 		{"_gc_10_3_4_me_ucode", fw_yc_me, FW_SIZE(me)},
 		{"_gc_10_3_4_pfp_ucode", fw_yc_pfp, FW_SIZE(pfp)},
 		{"_gc_10_3_4_ce_ucode", fw_yc_ce, FW_SIZE(ce)},
@@ -217,6 +243,7 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
 	KernelPatcher::RouteRequest reqs[] {
 		{"_psp_tmr_init", wrapPspTmrInit, orgPspTmrInit},
 		{"_psp_np_fw_load_capability_check", wrapCapCheck, orgCapCheck},
+		{"_psp_cmd_km_submit", wrapPspCmdSubmit, orgPspCmdSubmit},
 		{"_dmcub_dcn31_get_fw_constrant", wrapDcn31FwConstraint, orgDcn31FwConstraint},
 		{"_psp_power_down_event", wrapPspPowerDown, orgPspPowerDown},
 	};
@@ -248,4 +275,15 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
 		*reinterpret_cast<const uint8_t **>(desc + 0x20) = s.data;
 		LOG("fw: %s %#x -> %#x bytes", s.symbol + 11, oldSize, s.size);
 	}
+	// Substitute Raphael SDMA 5.2.6 firmware into HWLibs' _sdma_5_2_3_ucode (0x30-byte header + 0x8400 image)
+	if (auto sdmaDesc = patcher.solveSymbol<uint8_t *>(index, "_sdma_5_2_3_ucode", address, size)) {
+		uint32_t oldSz = *reinterpret_cast<uint32_t *>(sdmaDesc + 0x08);
+		if (oldSz == FW_SIZE(sdma)) {
+			memcpy(sdmaDesc + 0x30, fw_yc_sdma, FW_SIZE(sdma));
+			LOG("fw: sdma_5_2_3_ucode replaced with Raphael sdma_5_2_6 (%#x bytes)", FW_SIZE(sdma));
+		} else {
+			LOG("fw: sdma_5_2_3_ucode size mismatch (%#x vs %#x)", oldSz, FW_SIZE(sdma));
+		}
+	}
+	patcher.clearError();
 }

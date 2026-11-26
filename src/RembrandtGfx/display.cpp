@@ -525,8 +525,8 @@ bool gKeepFams;
 
 // DMUB ABM SET_BACKLIGHT (type 0x42 sub 2): Navi23 DAL's ABM was never set up for this panel in the
 // Rembrandt firmware (no ABM SET_PIPE), so program the PWM like Linux dce_driver_set_backlight and
-// NULL the cmd (-rmbabm: pass it). level = u16.16 duty, 0x10000 = full; kept >= 2% so the panel
-// never goes dark.
+// NULL the cmd (-rmbabm: pass it). level = u16.16 duty, 0x10000 = full; kept >= 10% (>= 5.5% with
+// -rmblowpwm) so high-cutoff panels like CSOT 0x1659 never turn off the backlight at min slider.
 constexpr uint32_t BlPwmCntl = 0x34C0 + 0x2f19, BlPwmPeriod = BlPwmCntl + 2, BlPwmLock = BlPwmCntl + 3;
 
 // After S3 the DMUB firmware owns PWRSEQ0 (auto-1022-1102: the whole block reads 0 and ignores CPU and
@@ -537,7 +537,7 @@ struct BlRegs {
 	uint32_t cntl, period, refDiv1, refDiv2;
 };
 BlRegs gBlSaved;
-bool gNoFwBl, gPanelCntlInit;
+bool gNoFwBl, gPanelCntlInit, gLowPwm;
 bool cpuOwnsPwm() { return mmioRead(BlPwmPeriod) & 0xffff; }
 void dmubBacklight(uint32_t level);
 
@@ -832,8 +832,9 @@ void psWakeTick() {
 void setBacklight(uint32_t level) {
 	if (level > 0x10000)
 		level = 0x10000;
-	if (level < 0x10000 / 50)
-		level = 0x10000 / 50;
+	uint32_t minLevel = gLowPwm ? (0x10000 / 18) : (0x10000 / 10);
+	if (level < minLevel)
+		level = minLevel;
 	uint32_t per = mmioRead(BlPwmPeriod), bits = per >> 16 & 0x1f, cntl = mmioRead(BlPwmCntl);
 	if (!(per & 0xffff) && revivePwrseq0(level)) {
 		per = mmioRead(BlPwmPeriod);
@@ -876,10 +877,12 @@ void setBacklight(uint32_t level) {
 		IODelay(10);
 	gBlSaved = {mmioRead(BlPwmCntl), per, mmioRead(Seg2 + 0x2f18), mmioRead(Seg2 + 0x2f1d)};
 	savePwrseq0();
-	static uint32_t logged;
-	if (logged++ < 40)
+	static uint32_t logged, lastLevel = ~0u;
+	if (level != lastLevel && logged++ < 1000) {
+		lastLevel = level;
 		LOG("bl: level %x: BL_PWM_CNTL %x -> %x (period %x bits %u, pending polls %u)", level, cntl, mmioRead(BlPwmCntl), period,
 			bits, n);
+	}
 }
 
 static bool anyOtgOn() {
@@ -1083,8 +1086,8 @@ static void voteDispClk(uint32_t pixKhz) {
 	mhz = mhz < 600 ? 600 : mhz > 1200 ? 1200 : mhz;
 	if (gNoDispClk || mhz == cur)
 		return;
-	uint32_t r1 = vbiosSmcSend(0x4, mhz), g1 = mmioRead(0x16293);  // SetDispclkFreq
-	uint32_t r2 = vbiosSmcSend(0x6, mhz), g2 = mmioRead(0x16293);  // SetDppclkFreq
+	uint32_t r1 = vbiosSmcSend(0x4, mhz), g1 = vbiosSmcLastArg();  // SetDispclkFreq
+	uint32_t r2 = vbiosSmcSend(0x6, mhz), g2 = vbiosSmcLastArg();  // SetDppclkFreq
 	LOG("dmub-cmd: ext stream %u kHz: dispclk %u -> %u MHz (resp %x granted %u), dppclk (resp %x granted %u)", pixKhz,
 		cur, mhz, r1, g1, r2, g2);
 	cur = mhz;
@@ -1370,8 +1373,11 @@ void dmubBacklight(uint32_t level) {
 	bool ok = dmubInject(c, rep);
 	if (ok)
 		gBlSaved.cntl = cntl;
-	static uint32_t logged;
-	if (logged++ < 40 || !ok || !gPanelCntlInit)
+	static uint32_t logged, lastLevel = ~0u;
+	bool diff = level != lastLevel;
+	if (diff)
+		lastLevel = level;
+	if ((diff && logged++ < 1000) || !ok || !gPanelCntlInit)
 		LOG("bl: level %x via panel-cntl HW_INIT %s: sent cntl %x period %x ref_div1 %x ref_div2 %x; reply cur %x cntl %x period %x "
 			"ref_div1 %x flags %x",
 			level, ok ? "ok" : "FAILED", c[3], c[4], c[5], c[7], rep[2], rep[3], rep[4], rep[5], rep[6] & 0xFF);
@@ -1384,7 +1390,7 @@ void dmubBacklight(uint32_t level) {
 	c[2] = level;
 	c[3] = 0x101;
 	ok = dmubInject(c, nullptr);
-	if (logged < 40 || !ok)
+	if ((diff && logged < 1000) || !ok)
 		LOG("bl: level %x via DMUB ABM SET_BACKLIGHT%s", level, ok ? "" : " FAILED");
 }
 
@@ -1662,16 +1668,16 @@ uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint
 // AmdRegisterAccess::hwReadReg32 / readValidateReg32 / writeReg32 directly, with Navi23 offsets and
 // no remap. PHY A still dies asynchronously during commit_streams (odmsrc2, dcc1) with no DAL access
 // at fault; guard those paths too: never touch PHY holes, never write the PHY block, and check
-// RDPCSTX0 around each access. Log the caller as an offset in the extracted kext (__TEXT 0xbfe6000).
-constexpr mach_vm_address_t FbTextBase = 0xbfe6000;
+// RDPCSTX0 around each access. Log the caller as an offset in the extracted kext (__TEXT 0xbf54000).
+constexpr mach_vm_address_t FbTextBase = 0x0bf54000;
 mach_vm_address_t gFbText, orgHwRead, orgValRead, orgRawWrite;
 
 uint32_t callerOff(void *ra) { return static_cast<uint32_t>(reinterpret_cast<mach_vm_address_t>(ra) - gFbText + FbTextBase); }
 
 // AmdRadeonControllerNavi2::setupBootWatermarks copies DCHUBBUB watermark set A to B/C/D with raw
 // DCN 3.0.2 offsets (on 3.1.2 they hit other watermarks and DCHUBBUB_TEST_DEBUG_INDEX/DATA): remap.
-// Located by symbol (15.0 0xbfea1d2, 15.8.1 at another offset); same 0x36e-byte body in both.
-constexpr uint32_t BootWmSize = 0x36e;
+// Located by symbol (Tahoe 26.7.3 0x0bf58496, 0x36a-byte body).
+constexpr uint32_t BootWmSize = 0x36a;
 uint32_t gBootWmFirst, gBootWmLast;
 bool isNaviRawCaller(uint32_t caller) { return gBootWmFirst && caller >= gBootWmFirst && caller <= gBootWmLast; }
 
@@ -1767,6 +1773,11 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
 		return 1;
 	}
 	uint32_t before = phyPeek();
+	static uint32_t preLogged;
+	if (preLogged++ < 40) {
+		LOG("atom: >> table %u params %08x %08x %08x", idx, p0, p1, p2);
+		diskLogSync(50);
+	}
 	pwrseqWatch(true, "atom table", idx, p0);
 	auto ret = reinterpret_cast<Fn6>(orgExecTable)(helper, index, params, d, e, f);
 	pwrseqWatch(false, "atom table", idx, p0);
@@ -1980,25 +1991,33 @@ mach_vm_address_t gAgdcBase;
 constexpr mach_vm_address_t AgdcWsReady = 0x6914;
 
 void replayConnect(uint64_t ctrl) {
-	IOSleep(15000);
+	IOSleep(5000);
 	if (gAgdcBase) {
 		auto ready = reinterpret_cast<volatile int32_t *>(gAgdcBase + AgdcWsReady);
-		LOG("replay: AGDC sWindowServerReady %d -> 1", *ready);
-		if (*ready == 0)
+		int32_t cur = *ready;
+		if (cur == 0) {
 			*ready = 1;
-		IOSleep(40000);  // let displaypolicyd respawn, see it and start its policy engine
+			LOG("replay: AGDC sWindowServerReady 0 -> 1");
+			IOSleep(25000);  // let displaypolicyd respawn, see it and start its policy engine
+		} else {
+			LOG("replay: AGDC sWindowServerReady already %d", cur);
+			IOSleep(3000);
+		}
 	}
 	auto link = reinterpret_cast<Fn6>(gGetLink)(ctrl, 0, 0, 0, 0, 0);
-	LOG("replay: link0 %llx cached connected %u, new %u", link, link ? *reinterpret_cast<uint8_t *>(link + 0x494) : 0,
-		link ? *reinterpret_cast<uint8_t *>(link + 0x54) : 0);
+	bool otg = anyOtgOn();
+	LOG("replay: link0 %llx cached connected %u, new %u, otg %u", link,
+	    link ? *reinterpret_cast<uint8_t *>(link + 0x494) : 0,
+	    link ? *reinterpret_cast<uint8_t *>(link + 0x54) : 0,
+	    otg ? 1u : 0u);
 	if (!link)
 		return;
 	// Since earlyOpen, link 0 is already connected here. detectDisplays re-detects EVERY link, and
 	// re-detecting the HDMI link swapped its sink under WindowServer's validateDetailedTiming:
-	// auto-1020-1205 panicked (stream from a sink with link NULL). Replay only if still needed
-	// (`-rmbreplayall` = always, old behaviour).
-	if (*reinterpret_cast<uint8_t *>(link + 0x494) && !checkKernelArgument("-rmbreplayall")) {
-		LOG("replay: link0 already connected, skipped");
+	// auto-1020-1205 panicked (stream from a sink with link NULL). Replay only if OTG is still off
+	// or `-rmbreplayall` is set.
+	if (*reinterpret_cast<uint8_t *>(link + 0x494) && otg && !checkKernelArgument("-rmbreplayall")) {
+		LOG("replay: link0 already connected and OTG active, skipped");
 		return;
 	}
 	*reinterpret_cast<uint8_t *>(link + 0x494) = 0;
@@ -2578,8 +2597,10 @@ void earlyOpen(void *, wait_result_t) {
 	} else {
 		LOG("open: opening framebuffer 0 before WindowServer (vtable slot %zu)", slot);
 		safeModesLog();
+		diskLogSync(300);
 		auto r = reinterpret_cast<IOReturn (*)(IOService *)>(vt[slot])(fb0);
 		LOG("open: framebuffer 0 open = %x", r);
+		diskLogSync(300);
 	}
 	fb0->release();
 }
@@ -2892,10 +2913,15 @@ uint64_t wrapPresEnq(uint64_t self, uint64_t mask) {
 // only registered by enableTransactions, which runs from setAttribute('wsrv') with
 // kIOWSAA_Transactional (0x10). Log every wsrv, enableTransactions result + registration refs
 // (+0x158 vbl 'vblx', +0x160 vupd 'vbl '/'vsnc'), setInterruptState calls.
-mach_vm_address_t orgFbSetAttr, orgPresEnable, orgFbSetIntState;
+mach_vm_address_t orgFbSetAttr, orgPresEnable, orgFbSetIntState, orgSetOutPwr;
 uint32_t (*gFbSetPipeIntState)(uint64_t, bool);
-uint32_t gWsrvLines, gIntStateLines;
+uint32_t gWsrvLines, gIntStateLines, gFbOtherLines;
 bool gPresSelfEnabled[PresMax];
+
+static char fourccChar(uint32_t v, int shift) {
+	char c = static_cast<char>((v >> shift) & 0xff);
+	return (c >= 32 && c < 127) ? c : '.';
+}
 
 uint32_t wrapFbSetAttr(uint64_t fb, uint32_t attr, uint64_t val) {
 	auto r = reinterpret_cast<uint32_t (*)(uint64_t, uint32_t, uint64_t)>(orgFbSetAttr)(fb, attr, val);
@@ -2905,6 +2931,22 @@ uint32_t wrapFbSetAttr(uint64_t fb, uint32_t attr, uint64_t val) {
 		LOG("presdiag: FB ctl %u setAttribute wsrv %llx (state %llu%s%s) -> %x; presenter %llx vblreg %llx vupdreg %llx",
 		    *reinterpret_cast<volatile uint8_t *>(fb + 0x1e0), val, val & 0xf, (val & 0x10) ? " Transactional" : "",
 		    (val & 0x400) ? " NonConsole" : "", r, pres, pres ? presQ(pres, 0x158) : 0, pres ? presQ(pres, 0x160) : 0);
+	} else if (attr != 0x77737276 && gFbOtherLines < 200) {
+		gFbOtherLines++;
+		LOG("bl: FB ctl %u setAttribute '%c%c%c%c' (%x) val %llx -> %x",
+		    *reinterpret_cast<volatile uint8_t *>(fb + 0x1e0), fourccChar(attr, 24), fourccChar(attr, 16),
+		    fourccChar(attr, 8), fourccChar(attr, 0), attr, val, r);
+	}
+	return r;
+}
+
+uint32_t wrapSetOutPwr(uint64_t fb, uint32_t state) {
+	uint8_t ctl = *reinterpret_cast<volatile uint8_t *>(fb + 0x1e0);
+	static uint32_t last[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+	auto r = reinterpret_cast<uint32_t (*)(uint64_t, uint32_t)>(orgSetOutPwr)(fb, state);
+	if (ctl < 8 && last[ctl] != state) {
+		last[ctl] = state;
+		LOG("bl: FB ctl %u setOutputPowerState(%u) -> %x", ctl, state, r);
 	}
 	return r;
 }
@@ -3070,20 +3112,38 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
 		uint32_t v = value > BkltMax ? BkltMax : static_cast<uint32_t>(value);
 		gBrgt = (v * BrgtMax + BkltMax / 2) / BkltMax;
 		static uint32_t logged;
-		if (logged++ < 40)
+		static uintptr_t lastVal = ~0ul;
+		if (value != lastVal && logged++ < 1000) {
+			lastVal = value;
 			LOG("bl: bklt set %lu", value);
+		}
 		setBacklight(static_cast<uint32_t>((uint64_t)v * 0x10000 / BkltMax));
 		return kIOReturnSuccess;
 	}
 	if (attr == AttrBrgt && conn == 0 && isPanelFb(fb)) {
 		gBrgt = value > BrgtMax ? BrgtMax : static_cast<uint32_t>(value);
 		static uint32_t logged;
-		if (logged++ < 40)
+		static uintptr_t lastVal = ~0ul;
+		if (value != lastVal && logged++ < 1000) {
+			lastVal = value;
 			LOG("bl: brgt set %lu", value);
+		}
 		setBacklight(static_cast<uint32_t>((uint64_t)gBrgt * 0x10000 / BrgtMax));
 		return kIOReturnSuccess;
 	}
-	return reinterpret_cast<SetAttrFn>(orgSetAttr)(fb, conn, attr, value);
+	auto r = reinterpret_cast<SetAttrFn>(orgSetAttr)(fb, conn, attr, value);
+	if (conn == 0 && isPanelFb(fb)) {
+		static uint32_t otherLogged, lastAttr;
+		static uintptr_t lastOtherVal = ~0ul;
+		if ((attr != lastAttr || value != lastOtherVal) && otherLogged++ < 200) {
+			lastAttr = attr;
+			lastOtherVal = value;
+			LOG("bl: conn 0 attr '%c%c%c%c' (%x) = %lx -> %x",
+			    fourccChar(attr, 24), fourccChar(attr, 16), fourccChar(attr, 8), fourccChar(attr, 0),
+			    attr, value, r);
+		}
+	}
+	return r;
 }
 
 // AppleIntelPanel::setDisplay looks the panel up in its personality's "ApplePanels" by
@@ -3094,9 +3154,9 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
 using PanelSetDisplayFn = bool (*)(IOService *, IOService *);
 mach_vm_address_t orgPanelSetDisplay;
 constexpr size_t PanelUidOff = 0x108;  // AppleIntelPanel _UID field (AppleBacklight 180.11 start)
-// AGDCBacklightControl F10T9c84 curve (max 0x375), scaled to 0..BkltMax below.
-const uint16_t kPanelCurve[] {0x0000, 0x002f, 0x0036, 0x0040, 0x004b, 0x0058, 0x0067, 0x0077, 0x008b,
-                              0x00af, 0x00dd, 0x0118, 0x0160, 0x01ba, 0x022c, 0x02bf, 0x0375};
+// Scaled curve starting at ~10% of max (0x375) so notch 1 sits just above the 10% floor.
+const uint16_t kPanelCurve[] {0x0059, 0x0064, 0x0071, 0x0080, 0x0092, 0x00a7, 0x00bf, 0x00da, 0x00f9,
+                              0x011d, 0x0147, 0x0177, 0x01af, 0x01f0, 0x0242, 0x02b5, 0x0375};
 
 void addPanelEntry(IOService *panel, IOService *display, char *key, size_t keySize) {
 	auto pid = OSDynamicCast(OSNumber, display->getProperty("DisplayProductID"));
@@ -3176,6 +3236,7 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
 	gNoFwBl = checkKernelArgument("-rmbnofwbl");
 	gNoRevive = checkKernelArgument("-rmbnorevive");
 	gFwAbmSet = checkKernelArgument("-rmbfwabmset");
+	gLowPwm = checkKernelArgument("-rmblowpwm");
 	if (!gInboxLock)
 		gInboxLock = IOLockAlloc();
 	edpLinkWatchStart();
@@ -3281,6 +3342,7 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
 			{"__ZN29AMDRadeonX6000_AmdFbPresenter25transactionVUpdateHandlerEP8OSObjectPv", wrapPresVupd, orgPresVupd},
 			{"__ZN29AMDRadeonX6000_AmdFbPresenter19enqueueTransactionsEy", wrapPresEnq, orgPresEnq},
 			{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer12setAttributeEjm", wrapFbSetAttr, orgFbSetAttr},
+			{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer19setOutputPowerStateENS_15AmdFbPowerStateE", wrapSetOutPwr, orgSetOutPwr},
 			{"__ZN29AMDRadeonX6000_AmdFbPresenter18enableTransactionsEv", wrapPresEnable, orgPresEnable},
 			{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer17setInterruptStateEPvj", wrapFbSetIntState, orgFbSetIntState},
 		};
@@ -3318,7 +3380,7 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
 		patcher.clearError();
 	}
 
-	constexpr mach_vm_address_t TextBase = FbTextBase, RegWait = 0xc0f6bd7;
+	constexpr mach_vm_address_t TextBase = FbTextBase, RegWait = 0x0c064d23;
 	static const uint8_t prologue[] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
 	auto at = address + (RegWait - TextBase);
 	if (memcmp(reinterpret_cast<void *>(at), prologue, sizeof(prologue))) {
@@ -3329,7 +3391,7 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
 	LOG("dcn: generic_reg_wait %s", orgRegWait ? "hooked" : "hook FAILED");
 	patcher.clearError();
 
-	constexpr mach_vm_address_t DalLog = 0xc14fb83;
+	constexpr mach_vm_address_t DalLog = 0x0c0bd7b3;
 	static const uint8_t logPrologue[] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec};
 	auto logAt = address + (DalLog - TextBase);
 	if (memcmp(reinterpret_cast<void *>(logAt), logPrologue, sizeof(logPrologue))) {
@@ -3337,7 +3399,8 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
 		return;
 	}
 	auto r = patcher.routeFunction(logAt, reinterpret_cast<mach_vm_address_t>(wrapDalLog), false);
-	LOG("dcn: dm_logger_write %s", r ? "hooked" : "hook FAILED");
+	bool ok = patcher.getError() == KernelPatcher::Error::NoError;
+	LOG("dcn: dm_logger_write %s (ret %llx, err %d)", ok ? "hooked" : "hook FAILED", r, patcher.getError());
 	patcher.clearError();
 }
 

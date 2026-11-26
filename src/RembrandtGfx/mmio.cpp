@@ -48,21 +48,6 @@ static bool mapMmio() {
 	return gMmio != nullptr;
 }
 
-bool mmioAvailable() { return mapMmio(); }
-
-uint32_t mmioRead(uint32_t reg) {
-	return mapMmio() && reg < RegApertureSize / 4 ? gMmio[reg] : 0xFFFFFFFF;
-}
-
-void mmioWrite(uint32_t reg, uint32_t value) {
-	if (mapMmio() && reg < RegApertureSize / 4)
-		gMmio[reg] = value;
-}
-
-// CPU-visible VRAM (BAR0, 256 MB window onto the carve-out), mapped one page at a time.
-static IODeviceMemory *gVram;
-static IOMemoryMap *gVramPage;
-static uint64_t gVramPageOff = ~0ULL;
 // gVramPage is shared by every thread (DMUB ring code, dmub poll, vmwatch, submitscan): without this
 // lock one thread released the page another was still reading through (ptscan page fault, 10-25).
 // Also keeps MM_INDEX/MM_DATA pairs atomic.
@@ -76,6 +61,64 @@ static IOLock *vramLock() {
 	}
 	return gVramLock;
 }
+
+bool mmioAvailable() { return mapMmio(); }
+
+uint32_t mmioRead(uint32_t reg) {
+	if (!mapMmio())
+		return 0xFFFFFFFF;
+	if (reg < RegApertureSize / 4)
+		return gMmio[reg];
+	auto l = vramLock();
+	if (l) IOLockLock(l);
+	gMmio[0x6] = 0;  // MM_INDEX_HI = 0
+	gMmio[0x0] = reg << 2;
+	uint32_t v = gMmio[0x1];
+	if (l) IOLockUnlock(l);
+	return v;
+}
+
+void mmioWrite(uint32_t reg, uint32_t value) {
+	if (!mapMmio())
+		return;
+	if (reg < RegApertureSize / 4) {
+		gMmio[reg] = value;
+		return;
+	}
+	auto l = vramLock();
+	if (l) IOLockLock(l);
+	gMmio[0x6] = 0;  // MM_INDEX_HI = 0
+	gMmio[0x0] = reg << 2;
+	gMmio[0x1] = value;
+	if (l) IOLockUnlock(l);
+}
+
+// SMN indirect access via NBIO PCIE_INDEX2 (0x0e = byte 0x38) / PCIE_DATA2 (0x0f = byte 0x3c).
+uint32_t smnRead(uint32_t byteAddr) {
+	if (!mapMmio())
+		return 0xFFFFFFFF;
+	auto l = vramLock();
+	if (l) IOLockLock(l);
+	gMmio[0x0e] = byteAddr;
+	uint32_t v = gMmio[0x0f];
+	if (l) IOLockUnlock(l);
+	return v;
+}
+
+void smnWrite(uint32_t byteAddr, uint32_t value) {
+	if (!mapMmio())
+		return;
+	auto l = vramLock();
+	if (l) IOLockLock(l);
+	gMmio[0x0e] = byteAddr;
+	gMmio[0x0f] = value;
+	if (l) IOLockUnlock(l);
+}
+
+// CPU-visible VRAM (BAR0, 256 MB window onto the carve-out), mapped one page at a time.
+static IODeviceMemory *gVram;
+static IOMemoryMap *gVramPage;
+static uint64_t gVramPageOff = ~0ULL;
 
 static bool findVram() {
 	if (gVram)
@@ -154,6 +197,27 @@ bool vramWrite32(uint64_t off, uint32_t value) {
 		*reinterpret_cast<volatile uint32_t *>(p) = value;
 	IOLockUnlock(l);
 	return p != nullptr;
+}
+
+bool vramCopy(uint64_t dstOff, uint64_t srcOff, uint64_t sz) {
+	if (!findVram() || !sz)
+		return false;
+	uint64_t vlen = gVram->getLength();
+	if (dstOff + sz > vlen || srcOff + sz > vlen)
+		return false;
+	auto srcMap = gVram->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache, srcOff, sz);
+	auto dstMap = gVram->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache, dstOff, sz);
+	bool ok = false;
+	if (srcMap && dstMap) {
+		auto s = reinterpret_cast<volatile const uint64_t *>(srcMap->getVirtualAddress());
+		auto d = reinterpret_cast<volatile uint64_t *>(dstMap->getVirtualAddress());
+		for (uint64_t i = 0; i < sz / 8; i++)
+			d[i] = s[i];
+		ok = true;
+	}
+	if (dstMap) dstMap->release();
+	if (srcMap) srcMap->release();
+	return ok;
 }
 
 // OSSSYS (IH) rings 0-2: {cntl, rptr, wptr} offsets from OSSSYS seg0 base 0x10A0 (osssys 5.0 layout).

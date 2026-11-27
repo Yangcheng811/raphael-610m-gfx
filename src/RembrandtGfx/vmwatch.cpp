@@ -37,10 +37,15 @@ struct Xlate {
 Xlate walk(uint32_t status, uint64_t faultPage, bool verbose = true) {
 	Xlate x {};
 	uint32_t vmid = (status >> 20) & 0xF;
-	uint64_t fbPhys = (uint64_t)(gc(FbOffset) & 0xFFFFFF) << 24;
-	uint32_t cntl = gc(ctxCntl(vmid));
+	uint32_t fbOffReg = gc(FbOffset), cntl = gc(ctxCntl(vmid));
+	uint32_t fbLoReg = gc(0x16fc), fbHiReg = gc(0x16fd);
+	if (fbOffReg == 0xFFFFFFFF || cntl == 0xFFFFFFFF || fbLoReg == 0xFFFFFFFF || fbHiReg == 0xFFFFFFFF)
+		return x;
+	uint64_t fbPhys = (uint64_t)(fbOffReg & 0xFFFFFF) << 24;
 	uint32_t depth = (cntl >> 1) & 3, block = (cntl >> 3) & 0xF;
 	uint64_t base = reg64(ptBaseLo(vmid)), start = reg64(ptStartLo(vmid));
+	if (base == ~0ULL || start == ~0ULL)
+		return x;
 	if (verbose)
 		LOG("vmwatch: fault status %x (walker %u map %u cid %u rw %u) vmid %u page %llx; ctx cntl %x depth %u block %u base %llx start %llx fbPhys %llx",
 			status, (status >> 1) & 7, (status >> 8) & 1, (status >> 9) & 0x7F, (status >> 18) & 1, vmid, faultPage,
@@ -48,7 +53,9 @@ Xlate walk(uint32_t status, uint64_t faultPage, bool verbose = true) {
 	uint64_t page = faultPage - start;
 	uint32_t ptbBits = 9 + block, bfs = 0;
 	uint64_t entry = base;
-	uint64_t fbBase = (uint64_t)(gc(0x16fc) & 0xFFFFFF) << 24, fbTop = ((uint64_t)(gc(0x16fd) & 0xFFFFFF) << 24) | 0xFFFFFF;
+	uint64_t fbBase = (uint64_t)(fbLoReg & 0xFFFFFF) << 24, fbTop = ((uint64_t)(fbHiReg & 0xFFFFFF) << 24) | 0xFFFFFF;
+	if (fbTop < fbBase)
+		return x;
 	auto local = [&](uint64_t addr) { return addr >= fbBase && addr <= fbTop ? addr - fbBase : addr >= fbPhys && fbPhys ? addr - fbPhys : addr; };
 	for (int level = depth; level >= 0; level--) {
 		uint32_t shift = ptbBits + 9 * level;  // in pages
@@ -135,7 +142,7 @@ void dumpGpuVa(const char *what, uint32_t vmid, uint64_t va, uint32_t n) {
 constexpr uint32_t GC1 = 0xA000;
 uint32_t gc1(uint32_t off) { return mmioRead(GC1 + off); }
 
-void dumpTopology() {
+void dumpTopologyImpl() {
 	auto oldIdx = gc1(0x2200);
 	for (uint32_t se = 0; se < 2; se++)
 		for (uint32_t sh = 0; sh < 2; sh++) {
@@ -277,7 +284,7 @@ void watch(void *, wait_result_t) {
 	uint32_t reported = 0;
 	IOSleep(2000);
 	if (rmbVerbose()) {
-		dumpTopology();
+		dumpTopologyImpl();
 		dumpDmub("+2s");
 		IOSleep(1000);
 		dumpDmub("+3s");
@@ -476,23 +483,54 @@ void checkLeaf(ScanStats &s, uint32_t vmid, uint64_t va, uint64_t pte, uint64_t 
 // Walks one table level; page = first VA page covered by this table.
 void scanTable(ScanStats &s, uint32_t vmid, uint64_t table, int level, uint32_t ptbBits, uint32_t bfs, uint64_t page,
                uint64_t fbPhys, uint64_t fbBase, uint64_t vramSize, uint64_t flatEntries = 0) {
-	auto local = [&](uint64_t a) { return a >= fbBase && a < fbBase + vramSize ? a - fbBase : a - fbPhys; };
+	auto local = [&](uint64_t a, uint64_t &off) -> bool {
+		if (a >= fbBase && a < fbBase + vramSize) {
+			off = a - fbBase;
+			return true;
+		}
+		if (fbPhys && a >= fbPhys && a < fbPhys + vramSize) {
+			off = a - fbPhys;
+			return true;
+		}
+		return false;
+	};
+	uint64_t tblOff = 0;
+	if (!local(table, tblOff)) {
+		if (++s.badLocal <= 12)
+			LOG("ptscan: vmid %u level %d table %llx OUTSIDE VRAM (fb %llx phys %llx sz %llx)", vmid, level, table, fbBase, fbPhys, vramSize);
+		return;
+	}
 	uint64_t entries = flatEntries ? flatEntries : level == 0 ? (1U << ptbBits) >> bfs : 512;
 	uint64_t perEntry = level == 0 ? (1ULL << bfs) : (1ULL << (ptbBits + 9 * level));
 	for (uint64_t i = 0; i < entries && s.reads < 4000000; i++) {
-		uint64_t e = vramRead64(local(table) + i * 8);
+		if (tblOff + i * 8 + 8 > vramSize)
+			break;
+		uint64_t e = vramRead64(tblOff + i * 8);
 		s.reads++;
 		if (e == ~0ULL || !(e & 1))
 			continue;
 		uint64_t va = page + i * perEntry;
 		if (level != 0 && !(e & (1ULL << 54))) {
+			if (e & 2) {
+				if (++s.badSys <= 12)
+					LOG("ptscan: vmid %u level %d va %llx non-leaf PDE in SYSTEM RAM (pde %llx)", vmid, level, va << 12, e);
+				continue;
+			}
 			scanTable(s, vmid, e & 0x0000FFFFFFFFF000ULL, level - 1, ptbBits, (uint32_t)(e >> 59), va, fbPhys, fbBase, vramSize);
 			continue;
 		}
 		if (level == 0 && (e & (1ULL << 56)) && bfs) {
 			uint64_t sub = e & 0x0000FFFFFFFFFFC0ULL;
+			uint64_t subOff = 0;
+			if (!local(sub, subOff)) {
+				if (++s.badLocal <= 12)
+					LOG("ptscan: vmid %u va %llx TF sub-table %llx OUTSIDE VRAM (pte %llx)", vmid, va << 12, sub, e);
+				continue;
+			}
 			for (uint32_t j = 0; j < (1U << bfs); j++) {
-				uint64_t pte = vramRead64(local(sub) + j * 8);
+				if (subOff + j * 8 + 8 > vramSize)
+					break;
+				uint64_t pte = vramRead64(subOff + j * 8);
 				s.reads++;
 				if (pte != ~0ULL && (pte & 1))
 					checkLeaf(s, vmid, va + j, pte, 1, fbPhys, fbBase, vramSize);
@@ -530,13 +568,23 @@ void ptScanInit(KernelPatcher &patcher) {
 // in the VM), the GART's has bit 0 set; walk any nonzero base.
 void ptScanVmid(uint32_t vmid, bool quietIfSame) {
 	uint32_t cntl = gc(ctxCntl(vmid));
-	if (!(cntl & 1))
+	if (cntl == 0xFFFFFFFF || !(cntl & 1))
 		return;
-	uint64_t fbPhys = (uint64_t)(gc(FbOffset) & 0xFFFFFF) << 24;
-	uint64_t fbBase = (uint64_t)(gc(0x16fc) & 0xFFFFFF) << 24;
-	uint64_t vramSize = (((uint64_t)(gc(0x16fd) & 0xFFFFFF) << 24) | 0xFFFFFF) + 1 - fbBase;
+	uint32_t fbOffReg = gc(FbOffset), fbLoReg = gc(0x16fc), fbHiReg = gc(0x16fd);
+	if (fbOffReg == 0xFFFFFFFF || fbLoReg == 0xFFFFFFFF || fbHiReg == 0xFFFFFFFF)
+		return;
+	uint64_t fbPhys = (uint64_t)(fbOffReg & 0xFFFFFF) << 24;
+	uint64_t fbBase = (uint64_t)(fbLoReg & 0xFFFFFF) << 24;
+	uint64_t fbTop = (((uint64_t)(fbHiReg & 0xFFFFFF) << 24) | 0xFFFFFF) + 1;
+	if (fbTop <= fbBase)
+		return;
+	uint64_t vramSize = fbTop - fbBase;
 	uint32_t depth = (cntl >> 1) & 3, block = (cntl >> 3) & 0xF;
 	uint64_t base = reg64(ptBaseLo(vmid)), start = reg64(ptStartLo(vmid)), end = reg64(ptStartLo(vmid) + 0x20);
+	if (base == ~0ULL || start == ~0ULL || end == ~0ULL)
+		return;
+	if (depth == 0 && (end < start || end - start + 1 > 0x1000000))
+		return;
 	ScanStats s {};
 	// VMID0 (GART) is one flat table over start..end when depth 0; a PDB otherwise.
 	if (base & 0x0000FFFFFFFFF000ULL)
@@ -574,7 +622,11 @@ void ptScan(const char *why) {
 }
 
 uint64_t ptVmidBase(uint32_t vmid) {
-	return gc(ctxCntl(vmid)) & 1 ? reg64(ptBaseLo(vmid)) : 0;
+	uint32_t cntl = gc(ctxCntl(vmid));
+	if (cntl == 0xFFFFFFFF || !(cntl & 1))
+		return 0;
+	uint64_t base = reg64(ptBaseLo(vmid));
+	return base == ~0ULL ? 0 : base;
 }
 
 // MMHUB 2.3 (Rembrandt) view: Apple's VMPT jobs write Navi MMHUB 2.0 offsets, which are other
@@ -595,4 +647,9 @@ void mmhubDump(const char *why) {
 	}
 	buf[n] = 0;
 	LOG("mmhub: %s: enabled contexts%s", why, n ? buf : " none");
+}
+
+void dumpTopology() {
+	if (mmioAvailable())
+		dumpTopologyImpl();
 }

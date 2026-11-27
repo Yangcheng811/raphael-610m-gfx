@@ -1059,6 +1059,8 @@ static void scanKmods() {
 		if (!nvFound && !strncmp(kmod->name, "com.nullmoth.NVAccel", KMOD_MAX_NAME)) {
 			nvFound = true;
 			nvCopyPatch(kmod->address, kmod->size);
+			nvRemovablePatch(kmod->address, kmod->size);
+			nvHotplugWatchStart();
 		}
 		for (size_t i = 0; i < 3; i++) {  // 0 = HWLibs, 1 = Framebuffer, 2 = Accelerator
 			if (hooked[i] || strncmp(kmod->name, kexts[i].id, KMOD_MAX_NAME) || !kinfoReady(i))
@@ -1165,6 +1167,39 @@ static void routePciDevid(KernelPatcher &patcher, size_t index, mach_vm_address_
 static OSReturn wrapOSKextStart(void *kext, bool startDependencies) {
 	scanKmods();
 	return FunctionCast(wrapOSKextStart, orgOSKextStart)(kext, startDependencies);
+}
+
+extern "C" int rdmsr_carefully(uint32_t msr, uint32_t *lo, uint32_t *hi);
+
+// Dump any valid AMD SMCA (Scalable Machine Check Architecture) banks left over across a warm reset.
+void dumpAmdMca() {
+	uint32_t capLo = 0, capHi = 0, stGlobalLo = 0, stGlobalHi = 0;
+	if (rdmsr_carefully(0x179, &capLo, &capHi)) {
+		LOG("mca: MCG_CAP read failed");
+		return;
+	}
+	rdmsr_carefully(0x17A, &stGlobalLo, &stGlobalHi);
+	uint32_t banks = capLo & 0xFF;
+	if (banks > 32)
+		banks = 32;
+	uint32_t valid = 0;
+	for (uint32_t b = 0; b < banks; b++) {
+		uint32_t stLo = 0, stHi = 0;
+		uint32_t base = 0xC0002000u + b * 0x10u;
+		if (rdmsr_carefully(base + 1, &stLo, &stHi))
+			continue;
+		if (!(stHi & 0x80000000u))  // bit 63: Val
+			continue;
+		valid++;
+		uint32_t aLo = 0, aHi = 0, ipLo = 0, ipHi = 0, sLo = 0, sHi = 0;
+		rdmsr_carefully(base + 2, &aLo, &aHi);
+		rdmsr_carefully(base + 5, &ipLo, &ipHi);
+		rdmsr_carefully(base + 6, &sLo, &sHi);
+		LOG("mca: bank %u STATUS=%08x_%08x ADDR=%08x_%08x IPID=%08x_%08x SYND=%08x_%08x",
+			b, stHi, stLo, aHi, aLo, ipHi, ipLo, sHi, sLo);
+	}
+	LOG("mca: MCG_CAP=%08x_%08x MCG_STAT=%08x_%08x, %u banks checked, %u valid error(s)",
+		capHi, capLo, stGlobalHi, stGlobalLo, banks, valid);
 }
 
 static void pluginStart() {

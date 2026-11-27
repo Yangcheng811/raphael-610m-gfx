@@ -21,7 +21,10 @@
 
 #include <Headers/kern_api.hpp>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOService.h>
+#include <libkern/sysctl.h>
 #include <sys/sysctl.h>
 #include "rmb.hpp"
 
@@ -293,13 +296,8 @@ uint64_t nsSince(uint64_t t0) {
 	return ns;
 }
 
-}  // namespace
-
-// Called from the patched NullMoth block. Same work as the original loop: rows x
-// (min(pitches) & ~3) bytes, skipped when that is under 16 bytes.
-extern "C" void rmbNvCopy(uint8_t *dst, const uint8_t *src, uint32_t dstPitch, uint32_t srcPitch, uint32_t rows) {
-	uint32_t row = (dstPitch < srcPitch ? dstPitch : srcPitch) & ~3u;
-	if (row < 16 || !dst || !src)
+void rmbNvCopyRun(uint8_t *dst, const uint8_t *src, uint32_t dstPitch, uint32_t srcPitch, uint32_t rows, uint32_t row) {
+	if (!dst || !src || !rows || row < 4)
 		return;
 	uint64_t now;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
@@ -376,15 +374,268 @@ extern "C" void rmbNvCopy(uint8_t *dst, const uint8_t *src, uint32_t dstPitch, u
 	}
 }
 
-// NullMoth 2.6.3 NVDisplayPipe::performTransaction, copy block at +0x8d8 (vm 0x5148):
-// entry state: [rbp-0x90] dst kva, [rbp-0x30] src kva, [rbp-0x70] dst pitch, [rbp-0x48] src pitch,
-// r14d rows. After the block (vm 0x5378) the function reads [rbp-0xe8] = src pitch / 4,
-// [rbp-0x50] = rows, [rbp-0xd8] (stored before the block) and reassigns every other register.
+IOLock *gHotplugLock;
+IONotifier *gHotplugNotifier;
+volatile bool gHotplugPending, gHotplugRunning;
+
+bool sysctlGetInt(const char *name, int &out) {
+	int val = 0;
+	size_t len = sizeof(val);
+	if (sysctlbyname(name, &val, &len, nullptr, 0) != 0)
+		return false;
+	out = val;
+	return true;
+}
+
+bool sysctlSetInt(const char *name, int val) {
+	return sysctlbyname(name, nullptr, nullptr, &val, sizeof(val)) == 0;
+}
+
+void nvHotplugArmThread(void *, wait_result_t) {
+	for (;;) {
+		IOLockLock(gHotplugLock);
+		if (!gHotplugPending) {
+			gHotplugRunning = false;
+			IOLockUnlock(gHotplugLock);
+			return;
+		}
+		gHotplugPending = false;
+		IOLockUnlock(gHotplugLock);
+
+		IOSleep(1500);  // debounce simultaneous head publications
+		uint64_t upNs = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &upNs);
+		constexpr uint64_t kBootAutoGoNs = 40000000000ULL;
+		if (upNs < kBootAutoGoNs)
+			IOSleep(static_cast<uint32_t>((kBootAutoGoNs - upNs) / 1000000ULL));
+
+		int fb = 0, iop = 0, pub = 0, reg = 0, piped = 0, agdc = 0;
+		sysctlGetInt("debug.nvaccelfb", fb);
+		sysctlGetInt("debug.nvaccel_iop", iop);
+		sysctlGetInt("debug.nvaccel_heads_published", pub);
+		sysctlGetInt("debug.nvaccel_heads_piped", piped);
+		sysctlGetInt("debug.nvrmfb_agdc", agdc);
+		if (pub <= 0) {
+			LOG("nvhotplug: no heads published (pub=%d), skipping arm", pub);
+			continue;
+		}
+		if (fb >= 4 && iop == 1 && piped >= pub && agdc == 1) {
+			LOG("nvhotplug: already armed (fb=%d iop=%d agdc=%d pub=%d piped=%d)", fb, iop, agdc, pub, piped);
+			continue;
+		}
+
+		if (fb == 0) {
+			bool took = false;
+			for (int i = 0; i < 5; i++) {
+				sysctlSetInt("debug.nvaccelfb", 1);
+				IOSleep(500);
+				if (sysctlGetInt("debug.nvaccelfb", fb) && fb >= 1) {
+					took = true;
+					break;
+				}
+			}
+			if (!took) {
+				LOG("nvhotplug: debug.nvaccelfb=1 did not take (fb=%d)", fb);
+				continue;
+			}
+		}
+
+		sysctlSetInt("debug.nvaccelfb", 4);
+		sysctlSetInt("debug.nvrmfb_agdc_k5", 1);
+		sysctlSetInt("debug.nvrmfb_agdc", 1);
+		for (int i = 0; i < 10; i++) {
+			IOSleep(500);
+			if (sysctlGetInt("debug.nvrmfb_agdc", agdc) && agdc == 1)
+				break;
+		}
+		sysctlSetInt("debug.nvaccel_iop", 1);
+
+		sysctlGetInt("debug.nvaccelfb", fb);
+		sysctlGetInt("debug.nvaccel_iop", iop);
+		sysctlGetInt("debug.nvrmfb_agdc", agdc);
+		sysctlGetInt("debug.nvaccel_heads_published", pub);
+		sysctlGetInt("debug.nvaccel_heads_registered", reg);
+		sysctlGetInt("debug.nvaccel_heads_piped", piped);
+		LOG("nvhotplug: armed -> fb=%d iop=%d agdc=%d pub=%d reg=%d piped=%d", fb, iop, agdc, pub, reg, piped);
+	}
+}
+
+bool nvFbPublishedCb(void *, void *, IOService *service, IONotifier *) {
+	LOG("nvhotplug: NVRMNVDAFramebuffer published (%s)", service ? service->getName() : "?");
+	IOLockLock(gHotplugLock);
+	gHotplugPending = true;
+	if (!gHotplugRunning) {
+		gHotplugRunning = true;
+		thread_t t;
+		if (kernel_thread_start(nvHotplugArmThread, nullptr, &t) == KERN_SUCCESS)
+			thread_deallocate(t);
+		else
+			gHotplugRunning = false;
+	}
+	IOLockUnlock(gHotplugLock);
+	return true;
+}
+
+}  // namespace
+
+// Called from the patched NullMoth block. Same work as the original loop: rows x
+// (min(pitches) & ~3) bytes, skipped when that is under 16 bytes.
+extern "C" void rmbNvCopy(uint8_t *dst, const uint8_t *src, uint32_t dstPitch, uint32_t srcPitch, uint32_t rows) {
+	uint32_t row = (dstPitch < srcPitch ? dstPitch : srcPitch) & ~3u;
+	if (row < 16)
+		return;
+	rmbNvCopyRun(dst, src, dstPitch, srcPitch, rows, row);
+}
+
+// NullMoth 3.1 BGRA 8-bit copy path passes actual frame width in pixels as well as pitches.
+extern "C" void rmbNvCopy31(uint8_t *dst, const uint8_t *src, uint32_t dstPitch, uint32_t srcPitch, uint32_t rows, uint32_t widthPixels) {
+	uint32_t maxRow = (dstPitch < srcPitch ? dstPitch : srcPitch) & ~3u;
+	uint32_t wBytes = widthPixels * 4u;
+	uint32_t row = (wBytes && wBytes < maxRow ? wBytes : maxRow) & ~3u;
+	rmbNvCopyRun(dst, src, dstPitch, srcPitch, rows, row);
+}
+
+// Mark NVAccel (RTX 5060) as removable / external GPU (IOAccelConfig+0x8 bit 13 = 0x2000 ->
+// -[MTLIOAccelDevice isRemovable]), enabling Finder "Prefer External GPU" and eGPU preference
+// when the built-in 610M drives the internal panel. `-rmbnonvremovable` disables.
+void nvRemovablePatch(mach_vm_address_t address, size_t size) {
+	if (checkKernelArgument("-rmbnonvremovable")) {
+		LOG("nvremovable: disabled (-rmbnonvremovable)");
+		return;
+	}
+	// NVAccel::populateAccelConfig:
+	//   movabsq $0xf30844300, %rax; movq %rax, 0x8(%rbx)
+	static const uint8_t find[] {0x48, 0xb8, 0x00, 0x43, 0x84, 0x30, 0x0f, 0x00, 0x00, 0x00, 0x48, 0x89, 0x43, 0x08};
+	auto p = reinterpret_cast<uint8_t *>(address);
+	size_t at = 0, hits = 0;
+	for (size_t i = 0; i + sizeof(find) <= size; i++) {
+		if (!memcmp(p + i, find, sizeof(find))) {
+			at = i;
+			hits++;
+		}
+	}
+	if (hits != 1) {
+		LOG("nvremovable: NVAccel populateAccelConfig pattern found %zu times (want 1) - not patched", hits);
+		return;
+	}
+	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) {
+		LOG("nvremovable: kernel writing failed");
+		return;
+	}
+	p[at + 3] = 0x63;  // 0x30844300 -> 0x30846300 (set bit 13 = 0x2000)
+	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+	LOG("nvremovable: NVAccel populateAccelConfig @%llx+%zx flags 0x30844300 -> 0x30846300 (isRemovable=1)",
+	    address, at);
+}
+
+void nvHotplugWatchStart() {
+	if (checkKernelArgument("-rmbnonvhotplug")) {
+		LOG("nvhotplug: disabled (-rmbnonvhotplug)");
+		return;
+	}
+	static bool started;
+	if (started)
+		return;
+	started = true;
+	gHotplugLock = IOLockAlloc();
+	auto matching = IOService::serviceMatching("NVRMNVDAFramebuffer");
+	if (!gHotplugLock || !matching) {
+		if (matching)
+			matching->release();
+		LOG("nvhotplug: init failed (lock=%p matching=%p)", gHotplugLock, matching);
+		return;
+	}
+	gHotplugNotifier = IOService::addMatchingNotification(gIOPublishNotification, matching, nvFbPublishedCb, nullptr, nullptr);
+	matching->release();
+	LOG("nvhotplug: watching NVRMNVDAFramebuffer publication (%s)", gHotplugNotifier ? "armed" : "FAILED");
+}
+
+// NullMoth 2.6.3 / 3.1 NVDisplayPipe::performTransaction copy loop replacement.
 void nvCopyPatch(mach_vm_address_t address, size_t size) {
 	if (checkKernelArgument("-rmbnonvcopy")) {
 		LOG("nvcopy: disabled (-rmbnonvcopy)");
 		return;
 	}
+	auto p = reinterpret_cast<uint8_t *>(address);
+
+	// Try NullMoth 3.1 BGRA 8-bit copy block first (vm 0x6508..0x6528 + 0x6636..0x669a).
+	static const uint8_t find31a[] {
+		0xf6, 0x85, 0xc8, 0xfe, 0xff, 0xff, 0x01,       // testb $0x1, -0x138(%rbp)
+		0x0f, 0x85, 0xbe, 0x00, 0x00, 0x00,             // jne 0x65d3
+		0x83, 0xbd, 0x38, 0xfe, 0xff, 0xff, 0x03,       // cmpl $0x3, -0x1c8(%rbp)
+		0x0f, 0x83, 0x14, 0x01, 0x00, 0x00,             // jae 0x6636
+		0x31, 0xc9,                                     // xorl %ecx, %ecx
+		0xe9, 0x41, 0x01, 0x00, 0x00,                   // jmp 0x666a
+	};
+	static const uint8_t find31b[] {
+		0x31, 0xc9,                                     // xorl %ecx, %ecx
+		0x48, 0x8b, 0xbd, 0x30, 0xfe, 0xff, 0xff,       // movq -0x1d0(%rbp), %rdi
+		0x8b, 0x34, 0x8a,                               // movl (%rdx,%rcx,4), %esi
+		0x41, 0x89, 0x34, 0x8a,                         // movl %esi, (%r10,%rcx,4)
+		0x8b, 0x74, 0x8a, 0x04,                         // movl 0x4(%rdx,%rcx,4), %esi
+		0x41, 0x89, 0x74, 0x8a, 0x04,                   // movl %esi, 0x4(%r10,%rcx,4)
+		0x8b, 0x74, 0x8a, 0x08,                         // movl 0x8(%rdx,%rcx,4), %esi
+		0x41, 0x89, 0x74, 0x8a, 0x08,                   // movl %esi, 0x8(%r10,%rcx,4)
+		0x8b, 0x74, 0x8a, 0x0c,                         // movl 0xc(%rdx,%rcx,4), %esi
+		0x41, 0x89, 0x74, 0x8a, 0x0c,                   // movl %esi, 0xc(%r10,%rcx,4)
+	};
+	constexpr size_t off31b = 0x12e;
+	constexpr size_t blockLen31 = 0x65;
+	size_t at31 = 0, hits31 = 0;
+	for (size_t i = 0; i + off31b + blockLen31 <= size; i++) {
+		if (!memcmp(p + i, find31a, sizeof(find31a)) && !memcmp(p + i + off31b, find31b, sizeof(find31b))) {
+			at31 = i;
+			hits31++;
+		}
+	}
+	if (hits31 == 1) {
+		uint8_t branch31[20];
+		memset(branch31, 0x90, sizeof(branch31));
+		branch31[0] = 0xe9; branch31[1] = 0x1c; branch31[2] = 0x01; branch31[3] = 0x00; branch31[4] = 0x00;  // jmp 0x6636
+
+		static const uint8_t head31[] {
+			0x4c, 0x89, 0xd7,                          // mov rdi, r10              dst
+			0x48, 0x89, 0xd6,                          // mov rsi, rdx              src
+			0x8b, 0x95, 0x50, 0xfe, 0xff, 0xff,        // mov edx, [rbp-0x1b0]      dstPitch bytes
+			0x8b, 0x8d, 0x70, 0xfe, 0xff, 0xff,        // mov ecx, [rbp-0x190]      srcPitch bytes
+			0x44, 0x8b, 0x85, 0x90, 0xfe, 0xff, 0xff,  // mov r8d, [rbp-0x170]      rows
+			0x45, 0x89, 0xf9,                          // mov r9d, r15d             widthPixels
+			0x48, 0xb8,                                // movabs rax, rmbNvCopy31
+		};
+		uint8_t stub31[blockLen31];
+		memset(stub31, 0xcc, sizeof(stub31));
+		size_t n = sizeof(head31);
+		memcpy(stub31, head31, n);
+		auto fn = reinterpret_cast<uint64_t>(&rmbNvCopy31);
+		memcpy(stub31 + n, &fn, 8);
+		n += 8;
+		stub31[n++] = 0xff; stub31[n++] = 0xd0;  // call rax
+		static const uint8_t tail31[] {
+			0x44, 0x8b, 0xa5, 0xbc, 0xfe, 0xff, 0xff,  // mov r12d, [rbp-0x144]     live at 0x671e
+		};
+		memcpy(stub31 + n, tail31, sizeof(tail31));
+		n += sizeof(tail31);
+		stub31[n++] = 0xeb;
+		stub31[n] = static_cast<uint8_t>(blockLen31 - (n + 1));  // jmp 0x669b
+		n++;
+
+		sysctl_register_oid(&sysctl__debug_rmb_nvcopy);
+		if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) {
+			LOG("nvcopy: kernel writing failed");
+			return;
+		}
+		memcpy(p + at31 + 0x0d, branch31, sizeof(branch31));
+		memcpy(p + at31 + off31b, stub31, sizeof(stub31));
+		MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+		LOG("nvcopy: NullMoth 3.1 NVAccel BGRA copy loop @%llx+%zx replaced (%zu B stub), mode %d (sysctl debug.rmb_nvcopy: -1 auto, 0-4)",
+			address, at31 + off31b, n, gMode);
+		return;
+	}
+
+	// NullMoth 2.6.3 NVDisplayPipe::performTransaction, copy block at +0x8d8 (vm 0x5148):
+	// entry state: [rbp-0x90] dst kva, [rbp-0x30] src kva, [rbp-0x70] dst pitch, [rbp-0x48] src pitch,
+	// r14d rows. After the block (vm 0x5378) the function reads [rbp-0xe8] = src pitch / 4,
+	// [rbp-0x50] = rows, [rbp-0xd8] (stored before the block) and reassigns every other register.
 	static const uint8_t find[] {
 		0x8b, 0x45, 0x90, 0x4c, 0x8b, 0x5d, 0xb8, 0x41, 0x39, 0xc3, 0x89, 0xc1, 0x41, 0x0f, 0x42, 0xcb,
 		0x89, 0xca, 0xc1, 0xea, 0x02, 0x44, 0x89, 0xde, 0xc1, 0xee, 0x02, 0x48, 0x89, 0xb5, 0x18, 0xff,
@@ -392,13 +643,12 @@ void nvCopyPatch(mach_vm_address_t address, size_t size) {
 	};
 	const size_t blockLen = 0xe4;   // 0x5148..0x522b
 	const int32_t toAfter = 0x230;  // block start -> vm 0x5378
-	auto p = reinterpret_cast<uint8_t *>(address);
 	size_t at = 0, hits = 0;
 	for (size_t i = 0; i + blockLen <= size; i++)
 		if (!memcmp(p + i, find, sizeof(find)))
 			at = i, hits++;
 	if (hits != 1) {
-		LOG("nvcopy: NVAccel copy block found %zu times (want 1, NullMoth not 2.6.3?) - not patched", hits);
+		LOG("nvcopy: NVAccel copy block found %zu times (want 1, NullMoth 3.1 hits=%zu) - not patched", hits, hits31);
 		return;
 	}
 	static const uint8_t head[] {

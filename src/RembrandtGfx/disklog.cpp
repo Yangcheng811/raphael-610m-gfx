@@ -130,6 +130,7 @@ void diskLogThread(void *, wait_result_t) {
 			uint64_t ns;
 			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 			gOpenMs = ns / 1000000;
+			dumpAmdMca();
 		} else if (x == last && !closing) {
 			gBusyAt = 0;
 			gSyncDone = req;

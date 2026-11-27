@@ -16,13 +16,9 @@
 namespace {
 uint32_t gVbiosLastArg;
 int gVbiosMode = -1;  // -1 unprobed, 0 unavailable, 1 Raphael SMN, 2 Rembrandt MMIO
-}
 
-uint32_t vbiosSmcLastArg() { return gVbiosLastArg; }
-
-uint32_t vbiosSmcSend(uint32_t msg, uint32_t param) {
-	constexpr uint32_t SmnMsg = 0x03b1050c, SmnArg = 0x03b10994, SmnResp = 0x03b10998;
-	constexpr uint32_t Msg = 0x16283, Arg = 0x16293, Resp = 0x1629b;
+void probeVbiosMode() {
+	constexpr uint32_t SmnResp = 0x03b10998, Resp = 0x1629b;
 	if (gVbiosMode < 0) {
 		uint32_t sr = smnRead(SmnResp), mr = mmioRead(Resp);
 		LOG("dmub: VBIOSSMC probe smn(0x03b10998)=%08x mmio(0x1629b)=%08x", sr, mr);
@@ -33,6 +29,15 @@ uint32_t vbiosSmcSend(uint32_t msg, uint32_t param) {
 		else
 			gVbiosMode = 0;
 	}
+}
+}
+
+uint32_t vbiosSmcLastArg() { return gVbiosLastArg; }
+
+uint32_t vbiosSmcSend(uint32_t msg, uint32_t param) {
+	constexpr uint32_t SmnMsg = 0x03b1050c, SmnArg = 0x03b10994, SmnResp = 0x03b10998;
+	constexpr uint32_t Msg = 0x16283, Arg = 0x16293, Resp = 0x1629b;
+	probeVbiosMode();
 	if (gVbiosMode == 0) {
 		gVbiosLastArg = 0;
 		return 0;
@@ -102,6 +107,8 @@ void queryDpAlt() {
 
 // -rmbnodmub: never release the DMCUB (test whether the firmware boot gates the eDP PHY).
 bool gNoDmub;
+// -rmbnodmubpoll: exit the 10 ms DMCUB monitor thread right after initial release (no S3 wake).
+bool gNoDmubPoll;
 // -rmbzstate: keep PMFW's default Z-state / display idle optimizations (Navi23 DAL never controls them;
 // Linux dcn31 clk_mgr disallows Z-states unless it explicitly allows them).
 bool gKeepZstate;
@@ -143,8 +150,9 @@ void poll(void *, wait_result_t) {
 		if (!mmioAvailable())
 			continue;
 		pwrseqWakeTick();
-		// Without -rmbphypoll: sample PHY A only every 2 s, and only while the DMUB inbox is idle.
-		if (phyPollOn() || (i % 2000 == 0 && mmioRead(DmcubInbox1Rptr) == mmioRead(DmcubInbox1Wptr))) {
+		// Only sample RDPCSTX0 when -rmbphypoll is set: the RDPCS bus is shared with DMUB's PHY CR
+		// accesses (Linux never reads it from the CPU).
+		if (phyPollOn()) {
 			uint32_t p = mmioRead(PhyA);
 			if (p != phy) {
 				LOG("phy: +%u ms RDPCSTX0 %x -> %x", i, phy, p);
@@ -169,13 +177,15 @@ void poll(void *, wait_result_t) {
 				LOG("dmub: +%u ms CNTL %x: DAL wants DMCUB running, held in reset (-rmbnodmub)", i, cntl);
 			}
 		} else if (want && (cntl2 & 1)) {
-			uint32_t opt = (gNoPhyMux ? 0 : BootSelMuxPhyCdFg) | (gDpiaBoot ? BootDpia : 0) |
+			probeVbiosMode();
+			bool phyMux = !gNoPhyMux && gVbiosMode != 1;
+			uint32_t opt = (phyMux ? BootSelMuxPhyCdFg : 0) | (gDpiaBoot ? BootDpia : 0) |
 						   (gKeepZstate ? 0 : BootZ10Disable);
 			if (opt) {
 				uint32_t b = mmioRead(DmcubScratch14);
 				mmioWrite(DmcubScratch14, b | opt);
 				LOG("dmub: boot options %x -> %x (%s%s%s)", b, mmioRead(DmcubScratch14),
-					gNoPhyMux ? "" : "PHY C/D -> F/G mux for USB-C", gDpiaBoot ? " + DPIA bits like Linux" : "",
+					phyMux ? "PHY C/D -> F/G mux for USB-C" : "", gDpiaBoot ? " + DPIA bits like Linux" : "",
 					gKeepZstate ? "" : " + z10_disable");
 			}
 			mmioWrite(MmhubbubSoftReset, mmioRead(MmhubbubSoftReset) & ~0x100u);  // DMUIF_SOFT_RESET
@@ -221,6 +231,12 @@ void poll(void *, wait_result_t) {
 					LOG("dmub: VBIOSSMC Set%s(%u) resp %x arg %u, PHY %x", v.name, v.mhz, r, vbiosSmcLastArg(), phyPeek());
 				}
 				diskLogSync(100);
+			}
+			if (gNoDmubPoll) {
+				LOG("dmub: DMCUB released, stopping 10 ms poll thread (-rmbnodmubpoll)");
+				diskLogSync(100);
+				thread_terminate(current_thread());
+				return;
 			}
 		} else if (!want && !(cntl2 & 1) && released) {
 			// DAL reset the DMCUB (DCN 3.0 style): mirror it into CNTL2.
@@ -279,6 +295,7 @@ void dmubPollerStart() {
 		return;
 	started = true;
 	gNoDmub = checkKernelArgument("-rmbnodmub");
+	gNoDmubPoll = checkKernelArgument("-rmbnodmubpoll");
 	gKeepZstate = checkKernelArgument("-rmbzstate");
 	gNoClkVote = checkKernelArgument("-rmbnoclkvote");
 	gKeepPhyCg = checkKernelArgument("-rmbphycg");

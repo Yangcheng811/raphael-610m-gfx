@@ -34,6 +34,8 @@ const Golden kGoldenGc1033[] {
 	{GcSeg0 + 0x1025, 0xf17fffff, 0x01200007},  // PA_CL_ENHANCE
 	{GcSeg0 + 0x1070, 0xffffffff, 0x00000800},  // PA_SC_BINNER_TIMEOUT_COUNTER
 	{GcSeg0 + 0x107c, 0xffffffbf, 0x00000820},  // PA_SC_ENHANCE_2
+	{GcSeg0 + 0x10ba, 0x000017ff, 0x00001000},  // SQG_CONFIG (gc_10_3_6)
+	{GcSeg0 + 0x11b8, 0xffffff7f, 0x00010020},  // SX_DEBUG_1 (gc_10_3_6)
 	{GcSeg0 + 0x1588, 0xffffffff, 0x00100000},  // UTCL1_CTRL
 };
 
@@ -44,6 +46,8 @@ void applyGcGolden() {
 		mmioRead(GcSeg0 + 0xda4));
 	for (auto &g : kGoldenGc1033) {
 		uint32_t old = mmioRead(g.reg);
+		if (old == 0xFFFFFFFF)
+			continue;
 		uint32_t val = g.mask == 0xffffffff ? g.value : (old & ~g.mask) | (g.value & g.mask);
 		if (val != old) {
 			mmioWrite(g.reg, val);
@@ -94,6 +98,8 @@ static void guard(void *, wait_result_t) {
 		applyGcGolden();
 	}
 	LOG("golden guard: done, %u rewrites", hits);
+	if (checkKernelArgument("-rmbnogoldenguard"))
+		return;
 	uint32_t lateHits = 0;
 	for (;;) {
 		IOSleep(500);
@@ -102,7 +108,8 @@ static void guard(void *, wait_result_t) {
 		uint32_t gl2c = mmioRead(GcSeg1 + 0x2e03);
 		uint32_t gb = mmioRead(GcSeg0 + 0x13de);
 		uint32_t sdma = mmioRead(GcSeg0 + 0x1e);
-		if (gl2c != 0xFFFFFFFF && (gl2c != 0xfffffff3 || (gb & 0x0c1807ff) != 0x00000042 || sdma != gb)) {
+		if (gl2c != 0xFFFFFFFF && gb != 0xFFFFFFFF && sdma != 0xFFFFFFFF &&
+			(gl2c != 0xfffffff3 || (gb & 0x0c1807ff) != 0x00000042 || sdma != gb)) {
 			if (lateHits++ < 20)
 				LOG("golden guard late: GL2C %x GL2A %x GB_ADDR %x SDMA_GB %x UTCL1 %x GRBM %x",
 					gl2c, mmioRead(GcSeg1 + 0x2e21), gb, sdma,

@@ -13,7 +13,7 @@ volatile bool gKiqSleepSkip;
 namespace {
 
 mach_vm_address_t orgPopulateMemorySize, orgHWMemInit, orgInitVRAMInfo, orgEnableAllocations,
-	orgSetReservedVRAMOffset, orgUpdateHWInfoClocks, orgShouldAllocScanoutDcc, orgSdmaReset, orgResetHardware, orgPageOnOff, orgDoStretch, orgDoClear, orgDoExpand,
+	orgSetReservedVRAMOffset, orgUpdateHWInfoClocks, orgShouldAllocScanoutDcc, orgCollectStb, orgSdmaReset, orgResetHardware, orgPageOnOff, orgDoStretch, orgDoClear, orgDoExpand,
 	orgAccelSubmitCommands;
 
 uint64_t q(uint64_t obj, uint32_t off) { return *reinterpret_cast<uint64_t *>(obj + off); }
@@ -79,6 +79,7 @@ uint64_t wrapUpdateHWInfoClocks(uint64_t self, uint64_t b, uint64_t c, uint64_t 
 // SDMA0_GB_ADDR_CONFIG back to its 0x444 reset value; re-sync it after every reset.
 uint64_t wrapSdmaReset(uint64_t self, uint64_t ring, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
 	LOG("sdma-reset: ring type %llu", ring);
+	diskLogSync(100);
 	auto r = reinterpret_cast<Fn6>(orgSdmaReset)(self, ring, c, d, e, f);
 	syncSdmaAddrConfig("after SDMA reset");
 	return r;
@@ -86,6 +87,7 @@ uint64_t wrapSdmaReset(uint64_t self, uint64_t ring, uint64_t c, uint64_t d, uin
 
 uint64_t wrapResetHardware(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
 	LOG("hw-reset: resetHardware(%llx)", b);
+	diskLogSync(100);
 	auto r = reinterpret_cast<Fn6>(orgResetHardware)(self, b, c, d, e, f);
 	syncSdmaAddrConfig("after resetHardware");
 	return r;
@@ -149,6 +151,23 @@ uint64_t wrapShouldAllocScanoutDcc(uint64_t self, uint64_t b, uint64_t c, uint64
 	return 0;
 }
 
+// AMDRadeonX6000_AMDNavi23Hardware::collect_stb(AmdStbInfo*) reads Navi 23 STB registers
+// (0xecc182 / 0xecc183) inside IOAccelEventMachine2::hardwareErrorEvent(). On Raphael those
+// registers do not match Navi 23, so the loop runs past 0x7ff entries and spins forever while
+// holding the event machine mutex until WindowServer hits a 40 s watchdog timeout (gray screen).
+// Returning false is handled cleanly by AMDRTHardware::writeSTBDiagnosisReport and lets
+// getHardwareDiagnosisReport log the real GPU error. -rmballowstb restores Apple's behaviour.
+bool gAllowStb;
+uint64_t wrapCollectStb(uint64_t self, uint64_t info, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+	if (gAllowStb)
+		return reinterpret_cast<Fn6>(orgCollectStb)(self, info, c, d, e, f);
+	static uint32_t calls;
+	calls++;
+	LOG("stb: collect_stb(#%u, info %llx) skipped on Raphael", calls, info);
+	diskLogSync(100);
+	return 0;
+}
+
 #define PROBE_TRACE(name)                                                                     \
 	mach_vm_address_t org_##name;                                                            \
 	uint64_t wrap_##name(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) { \
@@ -165,12 +184,22 @@ PROBE_TRACE(AccelPowerUpHW)
 mach_vm_address_t org_Navi23HwPowerUp;
 uint64_t wrap_Navi23HwPowerUp(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
 	LOG(">> Navi23HwPowerUp");
-	auto u = [&](uint32_t off) { return *reinterpret_cast<uint32_t *>(a + off); };
-	for (uint32_t off = 0x40; rmbVerbose() && off < 0x1f0; off += 0x20)
-		LOG("hwinfo +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", off, u(off), u(off + 4), u(off + 8), u(off + 12),
-			u(off + 16), u(off + 20), u(off + 24), u(off + 28));
+	static bool hwinfoLogged;
+	if (!hwinfoLogged || rmbVerbose()) {
+		hwinfoLogged = true;
+		auto u = [&](uint32_t off) { return *reinterpret_cast<uint32_t *>(a + off); };
+		for (uint32_t off = 0x40; off < 0x1f0; off += 0x20)
+			LOG("hwinfo +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", off, u(off), u(off + 4), u(off + 8), u(off + 12),
+				u(off + 16), u(off + 20), u(off + 24), u(off + 28));
+	}
 	auto r = reinterpret_cast<Fn6>(org_Navi23HwPowerUp)(a, b, c, d, e, f);
 	LOG("<< Navi23HwPowerUp = %llx", r);
+	static bool topoLogged;
+	if (!topoLogged) {
+		topoLogged = true;
+		dumpTopology();
+		diskLogSync(100);
+	}
 	return r;
 }
 PROBE_TRACE(HWMemSetVirtualSpace)
@@ -905,13 +934,15 @@ void ihSnapshot(const char *why) {
 
 void logGpuHealth(const char *why) {
 	uint32_t grbm = mmioRead(0x1260 + 0x0da4);
-	uint32_t rlcCntl = mmioRead(0xA000 + 0x4c00), rlcPg = mmioRead(0xA000 + 0x4c43), gpm = mmioRead(0xA000 + 0x4e6e);
+	uint32_t rlcCntl = mmioRead(0xA000 + 0x4c00), rlcPg = mmioRead(0xA000 + 0x4c43), rlcCgcg = mmioRead(0xA000 + 0x4c49),
+	         gpm = mmioRead(0xA000 + 0x4e6e);
 	uint32_t safe = mmioRead(0xA000 + 0x4ca0), smuSafe = mmioRead(0xA000 + 0x4c09);
 	uint32_t fault = mmioRead(0x1260 + 0x15c8), fHi = mmioRead(0x1260 + 0x15ca), fLo = mmioRead(0x1260 + 0x15c9);
+	uint32_t mmFault = mmioRead(0x1A000 + 0x70c);
 	uint32_t gb = mmioRead(0x1260 + 0x13de), sdmaGb = mmioRead(0x1260 + 0x001e);
 	uint32_t gl2c = mmioRead(0xA000 + 0x2e03), gl2a = mmioRead(0xA000 + 0x2e21);
-	LOG("gpuhlt %s: GRBM %x RLC %x PG %x GPM %x SAFE %x/%x FAULT %x@%x_%08x GB %x/%x GL2 %x/%x",
-	    why, grbm, rlcCntl, rlcPg, gpm, safe, smuSafe, fault, fHi, fLo, gb, sdmaGb, gl2c, gl2a);
+	LOG("gpuhlt %s: GRBM %x RLC %x PG %x CGCG %x GPM %x SAFE %x/%x FAULT %x@%x_%08x MMFLT %x GB %x/%x GL2 %x/%x",
+	    why, grbm, rlcCntl, rlcPg, rlcCgcg, gpm, safe, smuSafe, fault, fHi, fLo, mmFault, gb, sdmaGb, gl2c, gl2a);
 }
 
 // -rmbsubmitscan: same census, but user command buffers DO reach the GPU. User VMIDs get their page
@@ -936,29 +967,52 @@ void submitScanThread(void *, wait_result_t) {
 	diskLogSync(100);
 	uint64_t seen[16] {};
 	uint32_t lastRp = ~0U, lastWp = ~0U, stuck = 0, lapicDumps = 0, firstStuck = ~0U;
-	uint32_t lastFault = 0, lastPg = ~0u, lastGl2c = ~0u;
-	for (uint32_t tick = 0; tick < 1800; tick++) {
+	uint32_t lastFault = 0, lastMmFault = 0, lastPg = ~0u, lastCgcg = ~0u, lastGl2c = ~0u, lastGb = ~0u, lastSdmaGb = ~0u;
+	bool wasGcFfff = false;
+	bool periodicPt = checkKernelArgument("-rmbptperiodic");
+	for (uint32_t tick = 0; tick < 12000; tick++) {
 		IOSleep(50);
+		uint32_t grbm = mmioRead(0x1260 + 0x0da4);
+		bool gcFfff = (grbm == 0xFFFFFFFF);
+		if (gcFfff != wasGcFfff) {
+			wasGcFfff = gcFfff;
+			logGpuHealth(gcFfff ? "gc-ffff-enter" : "gc-ffff-exit");
+			mmhubDump(gcFfff ? "gc-ffff-enter" : "gc-ffff-exit");
+			diskLogSync(50);
+		}
+		if (gcFfff)
+			continue;
 		uint32_t flt = mmioRead(0x1260 + 0x15c8);
-		if (flt && flt != 0xFFFFFFFF && flt != lastFault) {
-			lastFault = flt;
+		uint32_t mmFlt = mmioRead(0x1A000 + 0x70c);
+		bool newGcvFlt = flt && flt != 0xFFFFFFFF && flt != lastFault;
+		bool newMmFlt = mmFlt && mmFlt != 0xFFFFFFFF && mmFlt != lastMmFault;
+		if (newGcvFlt || newMmFlt) {
+			if (newGcvFlt)
+				lastFault = flt;
+			if (newMmFlt)
+				lastMmFault = mmFlt;
 			logGpuHealth("vmfault");
+			mmhubDump("vmfault");
 			diskLogSync(50);
 		}
 		// Once a second: IH ring0 read/write pointers (does the GPU still post interrupts, does the
 		// driver still consume them) + the GPU's INTx/MSI state.
 		if (tick % 20 == 0) {
-			uint32_t pg = mmioRead(0xA000 + 0x4c43), gl2c = mmioRead(0xA000 + 0x2e03);
-			if (pg != lastPg || gl2c != lastGl2c) {
+			uint32_t pg = mmioRead(0xA000 + 0x4c43), cgcg = mmioRead(0xA000 + 0x4c49), gl2c = mmioRead(0xA000 + 0x2e03);
+			uint32_t gb = mmioRead(0x1260 + 0x13de), sdmaGb = mmioRead(0x1260 + 0x001e);
+			if (pg != lastPg || cgcg != lastCgcg || gl2c != lastGl2c || gb != lastGb || sdmaGb != lastSdmaGb) {
 				lastPg = pg;
+				lastCgcg = cgcg;
 				lastGl2c = gl2c;
+				lastGb = gb;
+				lastSdmaGb = sdmaGb;
 				logGpuHealth("state-chg");
 				diskLogSync(50);
 			}
 			uint32_t rp = mmioRead(0x10A0 + 0x83), wp = mmioRead(0x10A0 + 0x84);
 			if (rp != lastRp && stuck >= 2)
 				panicKeep("irq: rptr moved %x -> %x (wptr %x) after %u s stuck", lastRp, rp, wp, stuck);
-			if (rp != lastRp || wp != lastWp || tick % 100 == 0) {
+			if (tick % 200 == 0 || (wp & 1) || stuck >= 2) {
 				char irq[160];
 				gpuIrqState(irq, sizeof(irq));
 				uint32_t fc, fe, fs;
@@ -987,7 +1041,7 @@ void submitScanThread(void *, wait_result_t) {
 			uint64_t base = ptVmidBase(v);
 			bool changed = base != seen[v];
 			seen[v] = base;
-			if (base && (changed || tick % 20 == 0)) {
+			if (base && (changed || (periodicPt && tick % 100 == 0))) {
 				if (changed) {
 					LOG("ptscan: vmid %u now live, base %llx (tick %u)", v, base, tick);
 					mmhubDump("gc vmid live");
@@ -1016,9 +1070,44 @@ uint64_t wrapAccelSubmitScan(uint64_t self, uint64_t desc) {
 	return reinterpret_cast<uint64_t (*)(uint64_t, uint64_t)>(orgAccelSubmitCommands)(self, desc);
 }
 
+// Mark AMD 610M as low-power (IOAccelConfig+0x8 bit 10 = 0x400 -> -[MTLIOAccelDevice isLowPower])
+// so Metal apps calling MTLCreateSystemDefaultDevice() prefer the discrete RTX 5060 while
+// WindowServer keeps driving the built-in display on the iGPU. `-rmbnoigpulowpower` disables.
+void patchIgpuLowPower(mach_vm_address_t address, size_t size) {
+	if (checkKernelArgument("-rmbnoigpulowpower")) {
+		LOG("igpulowpower: disabled (-rmbnoigpulowpower)");
+		return;
+	}
+	// AMDRadeonX6000_AMDGraphicsAccelerator::populateAccelConfig:
+	//   movl 0x8(%rbx), %ecx; orl $0x30804200, %ecx; movl %ecx, 0x8(%rbx)
+	static const uint8_t find[] {0x8b, 0x4b, 0x08, 0x81, 0xc9, 0x00, 0x42, 0x80, 0x30, 0x89, 0x4b, 0x08};
+	auto p = reinterpret_cast<uint8_t *>(address);
+	size_t at = 0, hits = 0;
+	for (size_t i = 0; i + sizeof(find) <= size; i++) {
+		if (!memcmp(p + i, find, sizeof(find))) {
+			at = i;
+			hits++;
+		}
+	}
+	if (hits != 1) {
+		LOG("igpulowpower: populateAccelConfig pattern found %zu times (want 1) - not patched", hits);
+		return;
+	}
+	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) {
+		LOG("igpulowpower: kernel writing failed");
+		return;
+	}
+	p[at + 6] = 0x46;  // 0x30804200 -> 0x30804600 (set bit 10 = 0x400)
+	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+	LOG("igpulowpower: AMDRadeonX6000 populateAccelConfig @%llx+%zx flags 0x30804200 -> 0x30804600 (isLowPower=1)",
+	    address, at);
+}
+
 void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	gAccelBase = address;
+	patchIgpuLowPower(address, size);
 	gKeepScanoutDcc = checkKernelArgument("-rmbscandcc");
+	gAllowStb = checkKernelArgument("-rmballowstb");
 	gGetHWChannelEngineRing = patcher.solveSymbol(index,
 		"__ZN26AMDRadeonX6000_AMDHardware12getHWChannelE20_eAMD_HW_ENGINE_TYPE18_eAMD_HW_RING_TYPE", address, size);
 	patcher.clearError();
@@ -1029,6 +1118,7 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
 		{"__ZN26AMDRadeonX6000_AMDHardware21setReservedVRAMOffsetEyy", wrapSetReservedVRAMOffset, orgSetReservedVRAMOffset},
 		{"__ZN26AMDRadeonX6000_AMDHardware18updateHWInfoClocksEv", wrapUpdateHWInfoClocks, orgUpdateHWInfoClocks},
 		{"__ZNK36AMDRadeonX6000_AMDAccelResourceAddr221shouldAllocScanoutDccEjjjj", wrapShouldAllocScanoutDcc, orgShouldAllocScanoutDcc},
+		{"__ZN32AMDRadeonX6000_AMDNavi23Hardware11collect_stbEP10AmdStbInfo", wrapCollectStb, orgCollectStb},
 		{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator9powerUpHWEv", wrap_AccelPowerUpHW, org_AccelPowerUpHW},
 		{"__ZN32AMDRadeonX6000_AMDNavi23Hardware7powerUpEv", wrap_Navi23HwPowerUp, org_Navi23HwPowerUp},
 		{"__ZN26AMDRadeonX6000_AMDHWMemory15setVirtualSpaceEP18IOMemoryDescriptor", wrap_HWMemSetVirtualSpace, org_HWMemSetVirtualSpace},

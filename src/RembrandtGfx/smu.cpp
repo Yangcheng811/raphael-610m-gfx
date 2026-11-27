@@ -23,7 +23,6 @@ bool gUseSmn = true;  // Raphael SMN mailbox accessed via PCIE_INDEX2/PCIE_DATA2
 // Raphael SMU 13.0.5 message IDs (Linux smu_v13_0_5_ppsmc.h); updated if fallback to 13.0.1 triggers.
 uint32_t PPSMC_MSG_TestMessage = 0x01;
 uint32_t PPSMC_MSG_GetSmuVersion = 0x02;
-uint32_t PPSMC_MSG_DisableGfxOff = 0x04;
 uint32_t PPSMC_MSG_GfxDeviceDriverReset = 0x0A;
 uint32_t PPSMC_MSG_DisallowGfxOff = 0x17;
 
@@ -88,6 +87,12 @@ uint64_t opStub(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t, uint64
 const Fn6 ops[] {OPS4(0), OPS4(4), OPS4(8), OPS4(12), OPS4(16), opStub<20>};
 static_assert(arrsize(ops) == OpCount, "one stub per op");
 
+static void disableGfxOff(const char *when) {
+	uint32_t arg = 0;
+	auto resp = sendMsg(PPSMC_MSG_DisallowGfxOff, arg, 1000);
+	LOG("%s: DisallowGfxOff(0x%x) resp %u arg %#x", when, PPSMC_MSG_DisallowGfxOff, resp, arg);
+}
+
 uint64_t smuSwInit(uint64_t in, uint64_t out, uint64_t, uint64_t, uint64_t, uint64_t) {
 	auto i = reinterpret_cast<uint32_t *>(in);
 	auto o = reinterpret_cast<uint8_t *>(out);
@@ -134,11 +139,8 @@ uint64_t smuSwInit(uint64_t in, uint64_t out, uint64_t, uint64_t, uint64_t, uint
 		haltGfxEngines("before MODE2");
 	if (checkKernelArgument("-rmbnomode2")) {  // experiment: rely on the previous run's exit MODE2
 		LOG("smu_sw_init: MODE2 skipped (-rmbnomode2)");
-		if (gUseSmn) {
-			arg = 0;
-			resp = sendMsg(PPSMC_MSG_DisallowGfxOff, arg, 1000);
-			LOG("smu_sw_init: DisallowGfxOff(0x%x) before gvm/psp -> resp %u arg %#x", PPSMC_MSG_DisallowGfxOff, resp, arg);
-		}
+		if (gUseSmn)
+			disableGfxOff("smu_sw_init");
 		return 0;
 	}
 	arg = 2;  // SMU_RESET_MODE_2
@@ -152,9 +154,7 @@ uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_
 	if (!handle || !in || !out)
 		return 1;
 	// Keep GFX powered while the PSP/RLC/GC bring-up below us pokes its registers.
-	uint32_t arg = 0;
-	auto resp = sendMsg(PPSMC_MSG_DisallowGfxOff, arg, 500);
-	LOG("smu_hw_init: DisallowGfxOff(0x%x) resp %u arg %#x", PPSMC_MSG_DisallowGfxOff, resp, arg);
+	disableGfxOff("smu_hw_init");
 	applyGcGolden();
 	startGoldenGuard();
 	dmubPollerStart();

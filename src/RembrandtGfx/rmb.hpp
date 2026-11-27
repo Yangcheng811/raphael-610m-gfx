@@ -35,6 +35,7 @@ void haltGfxEngines(const char *why);
 void smuExitReset(const char *tag);
 void startGoldenGuard();
 void diskLogStart(KernelPatcher &patcher);
+void dumpAmdMca();
 void diskLogSleep(bool sleeping);
 // Between WillSleep and wake: true. diskLogSync writes the log out now (waits ≤ ms).
 bool diskLogSleeping();
@@ -142,6 +143,7 @@ void ptScan(const char *why);
 void ptScanVmid(uint32_t vmid, bool quietIfSame = false);
 uint64_t ptVmidBase(uint32_t vmid);
 void mmhubDump(const char *why);  // 0 when the context is disabled
+void dumpTopology();
 void gartCensus(const char *when);
 // Save the GART at S3 entry; on wake put back PTEs that were valid then and are zero now.
 void gartSave();
@@ -156,3 +158,5 @@ void sleepRoute(KernelPatcher &patcher);
 void usb4SleepStart();
 void umdRoute(KernelPatcher &patcher);
 void nvCopyPatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: NullMoth copy loop
+void nvRemovablePatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: mark NVAccel isRemovable=1
+void nvHotplugWatchStart();  // nvcopy.cpp: auto-arm NVRM/NVAccel on external FB publish

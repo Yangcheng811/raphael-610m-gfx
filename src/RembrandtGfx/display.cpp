@@ -125,7 +125,8 @@ uint64_t nowUs() {
 }
 
 void traceAccess(bool rd, uint32_t reg, uint32_t hw, uint32_t val) {
-	auto &e = gTrace[gTraceN++ % TraceLen];
+	uint32_t idx = __atomic_fetch_add(&gTraceN, 1, __ATOMIC_RELAXED);
+	auto &e = gTrace[idx % TraceLen];
 	e = {nowUs(), reg, hw, val, rd};
 }
 
@@ -352,13 +353,13 @@ void fixAperture(uint32_t pipe) {
 	mmioWrite(AptHigh0 + off, hi);
 }
 
-// DCHUBBUB_DETn_CTRL: DCN 3.1 splits the 1792 KB return buffer (28 x 64 KB segments) between per-pipe
+// DCHUBBUB_DETn_CTRL: DCN 3.1.5 splits the 1024 KB return buffer (16 x 64 KB segments) between per-pipe
 // detile buffers and the compressed buffer; Navi23 (DCN 3.0, fixed DET) DAL never sizes it. The GOP
 // gives DET0 3 segments and every other pipe 0 -> that HUBP can't fetch at all (HUBP_UNDERFLOW, same
-// green screen). Give an unsized pipe Linux's default 384 KB (6 segments) if the buffer has room.
-// Verified live on HDMI pipe 1 (underflow gone). -rmbnodet leaves it.
+// green screen). Give an unsized pipe Linux's DCN 3.1.5 default 192 KB (3 segments) if the buffer has room.
+// -rmbnodet leaves it.
 bool gNoDet;
-constexpr uint32_t CompbufCtl = 0x398b, Det0Ctl = 0x398c, CrbSegs = 28, DefaultDetSegs = 6;
+constexpr uint32_t CompbufCtl = 0x398b, Det0Ctl = 0x398c, CrbSegs = 16, DefaultDetSegs = 3;
 void fixDet(uint32_t pipe) {
 	if (mmioRead(Det0Ctl + pipe) & 7)
 		return;
@@ -398,7 +399,31 @@ bool inboxHeld();
 extern uint32_t gDalWptr;
 
 mach_vm_address_t orgRead, orgWrite;
-thread_t gDalThread;
+constexpr uint32_t DalSlots = 16;
+thread_t gDalThreads[DalSlots];
+
+int dalEnter() {
+	thread_t self = current_thread();
+	for (uint32_t i = 0; i < DalSlots; i++) {
+		thread_t expected = nullptr;
+		if (__atomic_compare_exchange_n(&gDalThreads[i], &expected, self, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			return static_cast<int>(i);
+	}
+	return -1;
+}
+
+void dalLeave(int slot) {
+	if (slot >= 0)
+		__atomic_store_n(&gDalThreads[slot], nullptr, __ATOMIC_RELEASE);
+}
+
+bool inDal() {
+	thread_t self = current_thread();
+	for (uint32_t i = 0; i < DalSlots; i++)
+		if (__atomic_load_n(&gDalThreads[i], __ATOMIC_ACQUIRE) == self)
+			return true;
+	return false;
+}
 
 uint64_t wrapRead(uint64_t helper, uint64_t reg, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
 	uint32_t r = reg & 0xFFFFFFFF;
@@ -424,9 +449,9 @@ uint64_t wrapRead(uint64_t helper, uint64_t reg, uint64_t c, uint64_t d, uint64_
 		return 0;
 	}
 	phyEnter(true, r);
-	gDalThread = current_thread();
+	int dalSlot = dalEnter();
 	auto v = reinterpret_cast<Fn6>(orgRead)(helper, hw, c, d, e, f);
-	gDalThread = nullptr;
+	dalLeave(dalSlot);
 	if (auto k = fieldKind(hw); k != Fields::None)
 		v = fieldsToDal(k, v & 0xFFFFFFFF);
 	traceAccess(true, r, hw, v & 0xFFFFFFFF);
@@ -567,8 +592,9 @@ bool pwrseqProgrammed(uint32_t period, uint32_t blCntl) { return (period & 0xfff
 // it around every CPU write (DAL, raw AmdRegisterAccess, VBIOS tables) while it lives. Only while alive:
 // a dead block costs a 33 us bus timeout per read.
 bool gPsAlive;
+bool gPsWatchOn;
 void pwrseqWatch(bool before, const char *what, uint32_t reg, uint32_t val) {
-	if (!gPsAlive || (mmioRead(BlPwmPeriod) & 0xffff))
+	if (!gPsWatchOn || !gPsAlive || (mmioRead(BlPwmPeriod) & 0xffff))
 		return;
 	gPsAlive = false;
 	static uint32_t logged;
@@ -1653,11 +1679,11 @@ uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint
 	phyEnter(false, r);
 	traceAccess(false, r, hw, val & 0xFFFFFFFF);
 	usbcTraceWrite(hw, val & 0xFFFFFFFF);
-	gDalThread = current_thread();
+	int dalSlot = dalEnter();
 	pwrseqWatch(true, "DAL write", hw, val & 0xFFFFFFFF);
 	auto ret = reinterpret_cast<Fn6>(orgWrite)(helper, hw, val, d, e, f);
 	pwrseqWatch(false, "DAL write", hw, val & 0xFFFFFFFF);
-	gDalThread = nullptr;
+	dalLeave(dalSlot);
 	if (inboxLocked)
 		IOLockUnlock(gInboxLock);
 	phyExit(false, r, hw, val & 0xFFFFFFFF);
@@ -1681,18 +1707,29 @@ constexpr uint32_t BootWmSize = 0x36a;
 uint32_t gBootWmFirst, gBootWmLast;
 bool isNaviRawCaller(uint32_t caller) { return gBootWmFirst && caller >= gBootWmFirst && caller <= gBootWmLast; }
 
-bool isDisplayReg(uint32_t r) { return (r >= 0xc0 && r < 0x1260) || (r >= Seg2 && r < 0x8000); }
+bool isDisplayReg(uint32_t r) { return (r >= 0xc0 && r < 0x200) || (r >= Seg2 && r < 0x8000); }
+
+IOSimpleLock *gRawLogLock;
 
 void logRawAccess(bool rd, uint32_t r, uint32_t val, uint32_t caller) {
 	static uint64_t seen[256];
 	static uint32_t n;
 	uint64_t key = (uint64_t)r << 32 | caller;
-	for (uint32_t i = 0; i < n; i++)
+	bool fresh = false;
+	if (gRawLogLock)
+		IOSimpleLockLock(gRawLogLock);
+	uint32_t i = 0;
+	for (; i < n; i++)
 		if (seen[i] == key)
-			return;
-	if (n >= 256)
+			break;
+	if (i == n && n < 256) {
+		seen[n++] = key;
+		fresh = true;
+	}
+	if (gRawLogLock)
+		IOSimpleLockUnlock(gRawLogLock);
+	if (!fresh)
 		return;
-	seen[n++] = key;
 	auto m = find(r);
 	LOG("raw: %s %x%s%s = %x from fb+%x", rd ? "rd" : "wr", r, m ? " " : "", m ? m->name : "", val, caller);
 }
@@ -1722,7 +1759,7 @@ void rawPhyCheck(bool before, bool rd, uint32_t r, uint32_t val, uint32_t caller
 template <mach_vm_address_t &Org>
 uint64_t wrapRawRead(uint64_t self, uint64_t reg) {
 	uint32_t r = reg & 0xFFFFFFFF;
-	if (gDalThread == current_thread() || !isDisplayReg(r))
+	if (inDal() || !isDisplayReg(r))
 		return reinterpret_cast<uint64_t (*)(uint64_t, uint64_t)>(Org)(self, reg);
 	uint32_t caller = callerOff(__builtin_return_address(0));
 	if (isNaviRawCaller(caller))
@@ -1740,7 +1777,7 @@ uint64_t wrapRawRead(uint64_t self, uint64_t reg) {
 uint64_t wrapRawWrite(uint64_t self, uint64_t reg, uint64_t val) {
 	uint32_t r = reg & 0xFFFFFFFF;
 	eoi0Note(r, val & 0xFFFFFFFF);
-	if (gDalThread == current_thread() || !isDisplayReg(r))
+	if (inDal() || !isDisplayReg(r))
 		return reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t)>(orgRawWrite)(self, reg, val);
 	uint32_t caller = callerOff(__builtin_return_address(0));
 	if (isNaviRawCaller(caller))
@@ -1848,7 +1885,7 @@ void traceWrite(uint32_t reg, uint32_t hw, uint32_t val) {
 
 void traceDump(const char *why) {
 	uint64_t now = nowUs();
-	uint32_t n = gTraceN, first = n > TraceLen ? n - TraceLen : 0;
+	uint32_t n = __atomic_load_n(&gTraceN, __ATOMIC_RELAXED), first = n > TraceLen ? n - TraceLen : 0;
 	LOG("trace: %s; last %u of %u DAL accesses (t = us before now):", why, n - first, n);
 	for (uint32_t i = first; i < n; i++) {
 		auto &e = gTrace[i % TraceLen];
@@ -3237,8 +3274,11 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
 	gNoRevive = checkKernelArgument("-rmbnorevive");
 	gFwAbmSet = checkKernelArgument("-rmbfwabmset");
 	gLowPwm = checkKernelArgument("-rmblowpwm");
+	gPsWatchOn = checkKernelArgument("-rmbpswatch");
 	if (!gInboxLock)
 		gInboxLock = IOLockAlloc();
+	if (!gRawLogLock)
+		gRawLogLock = IOSimpleLockAlloc();
 	edpLinkWatchStart();
 	gNoColdPg = checkKernelArgument("-rmbnocoldpg");
 	gKeepPhyWrites = checkKernelArgument("-rmbphywr");

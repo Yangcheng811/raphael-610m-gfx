@@ -901,13 +901,32 @@ void setBacklight(uint32_t level) {
 	uint32_t n = 0;
 	while ((mmioRead(BlPwmLock) & 0x100) && n++ < 1000)  // BL_PWM_GRP1_REG_UPDATE_PENDING
 		IODelay(10);
+	// Mirror to PWRSEQ1 (+0x6c) if programmed and enabled (some eDP panels follow PWRSEQ1 or dual PWM).
+	constexpr uint32_t Pwrseq1Off = 0x6c;
+	uint32_t per1 = mmioRead(BlPwmPeriod + Pwrseq1Off), cntl1 = mmioRead(BlPwmCntl + Pwrseq1Off);
+	if (pwrseqProgrammed(per1, cntl1)) {
+		uint32_t bits1 = per1 >> 16 & 0x1f;
+		if (!bits1 || bits1 > 16)
+			bits1 = 16;
+		uint32_t period1 = per1 & ((1u << bits1) - 1);
+		uint32_t active1 = ((uint64_t)period1 * level >> 16) << (16 - bits1);
+		if (active1 > 0xffff)
+			active1 = 0xffff;
+		mmioWrite(BlPwmLock + Pwrseq1Off, mmioRead(BlPwmLock + Pwrseq1Off) | 1);
+		mmioWrite(BlPwmCntl + Pwrseq1Off, (cntl1 & ~0xffffu) | active1);
+		mmioWrite(BlPwmLock + Pwrseq1Off, mmioRead(BlPwmLock + Pwrseq1Off) & ~1u);
+	}
+	// Keep PANEL_BLON (PsCntl bit 0) enabled so dragging brightness to minimum never cuts backlight power.
+	uint32_t psCntl = mmioRead(PsCntl);
+	if (psCntl != 0 && (psCntl & 1u) == 0)
+		mmioWrite(PsCntl, psCntl | 1u);
 	gBlSaved = {mmioRead(BlPwmCntl), per, mmioRead(Seg2 + 0x2f18), mmioRead(Seg2 + 0x2f1d)};
 	savePwrseq0();
 	static uint32_t logged, lastLevel = ~0u;
 	if (level != lastLevel && logged++ < 1000) {
 		lastLevel = level;
-		LOG("bl: level %x: BL_PWM_CNTL %x -> %x (period %x bits %u, pending polls %u)", level, cntl, mmioRead(BlPwmCntl), period,
-			bits, n);
+		LOG("bl: level %x: BL_PWM_CNTL %x -> %x (period %x bits %u, pending polls %u, PsCntl %x)", level, cntl,
+		    mmioRead(BlPwmCntl), period, bits, n, mmioRead(PsCntl));
 	}
 }
 
@@ -1953,7 +1972,9 @@ void wrapDalLog(void *, int major, const char *fmt, ...) {
 	} else if (linkLine) {
 		const char *p = strstr(buf, "link: ");
 		uint32_t link = p ? (uint32_t)strtoul(p + 6, nullptr, 10) : 0;
-		if (link != 0 && gPendStream.pixKhz) {
+		if (link == 0 && gPendStream.pixKhz > 600000) {
+			voteDispClk(gPendStream.pixKhz);
+		} else if (link != 0 && gPendStream.pixKhz) {
 			gExtStream = gPendStream;
 			gExtLink = link;
 		}
@@ -3148,6 +3169,8 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
 	if (attr == AttrBklt && conn == 0 && isPanelFb(fb)) {
 		uint32_t v = value > BkltMax ? BkltMax : static_cast<uint32_t>(value);
 		gBrgt = (v * BrgtMax + BkltMax / 2) / BkltMax;
+		if (gBrgt == 0)
+			gBrgt = 1;
 		static uint32_t logged;
 		static uintptr_t lastVal = ~0ul;
 		if (value != lastVal && logged++ < 1000) {
@@ -3159,6 +3182,8 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
 	}
 	if (attr == AttrBrgt && conn == 0 && isPanelFb(fb)) {
 		gBrgt = value > BrgtMax ? BrgtMax : static_cast<uint32_t>(value);
+		if (gBrgt == 0)
+			gBrgt = 1;
 		static uint32_t logged;
 		static uintptr_t lastVal = ~0ul;
 		if (value != lastVal && logged++ < 1000) {
@@ -3243,16 +3268,39 @@ bool wrapPanelSetDisplay(IOService *panel, IOService *display) {
 	return r;
 }
 
+using PanelDoIntSetFn = bool (*)(IOService *, OSDictionary *, const OSSymbol *, uint32_t);
+mach_vm_address_t orgPanelDoIntSet;
+
+bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *sym, uint32_t val) {
+	if (panel && sym) {
+		const char *name = sym->getCStringNoCopy();
+		if (name && (!strcmp(name, "brightness") || !strcmp(name, "linear-brightness"))) {
+			auto vt = *reinterpret_cast<void ***>(panel);
+			auto getDsyp = reinterpret_cast<uint16_t (*)(IOService *)>(vt[0x8d8 / sizeof(void *)]);
+			auto setDsyp = reinterpret_cast<void (*)(IOService *, uint16_t)>(vt[0x8d0 / sizeof(void *)]);
+			uint16_t cur = getDsyp(panel);
+			if (cur != 2) {
+				setDsyp(panel, 2);
+				LOG("bl: AppleIntelPanelA::doIntegerSet(%s=%u): dsyp %u -> 2", name, val, cur);
+			}
+		}
+	}
+	return reinterpret_cast<PanelDoIntSetFn>(orgPanelDoIntSet)(panel, params, sym, val);
+}
+
 }  // namespace
 
 void displayRouteBacklight(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	if (checkKernelArgument("-rmbnopanel"))
 		return;
-	KernelPatcher::RouteRequest req {"__ZN15AppleIntelPanel10setDisplayEP9IODisplay", wrapPanelSetDisplay, orgPanelSetDisplay};
-	if (!patcher.routeMultiple(index, &req, 1, address, size))
-		LOG("bl: failed to route AppleIntelPanel::setDisplay (err %d)", patcher.getError());
+	KernelPatcher::RouteRequest reqs[] {
+		{"__ZN15AppleIntelPanel10setDisplayEP9IODisplay", wrapPanelSetDisplay, orgPanelSetDisplay},
+		{"__ZN16AppleIntelPanelA12doIntegerSetEP12OSDictionaryPK8OSSymbolj", wrapPanelDoIntSet, orgPanelDoIntSet},
+	};
+	if (!patcher.routeMultiple(index, reqs, address, size))
+		LOG("bl: failed to route AppleIntelPanel hooks (err %d)", patcher.getError());
 	else
-		LOG("bl: AppleIntelPanel::setDisplay hook installed");
+		LOG("bl: AppleIntelPanel::setDisplay + doIntegerSet hooks installed");
 	patcher.clearError();
 }
 
@@ -3364,6 +3412,48 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
 		else
 			LOG("bl: brgt attribute hooks installed");
 		patcher.clearError();
+	}
+	// Enable DSC on SIGNAL_TYPE_EDP (0x80) in addition to SIGNAL_TYPE_DISPLAY_PORT (0x20):
+	// Apple's AmdDalServices hardcodes cmpl $0x20, 0x3ec(stream) in setupDsc, createStream,
+	// and sendDscEnableToDisplay (DPCD 0x160). AMD DC core already handles eDP (0x80) DSC.
+	// Patch each check to testb $0xa0 (0x20|0x80), 0x3ec(stream); je ... (-rmbno240 disables).
+	if (!checkKernelArgument("-rmbno240")) {
+		auto base = reinterpret_cast<uint8_t *>(address);
+		struct DscPatch {
+			const char *name;
+			const uint8_t *find;
+			const uint8_t *repl;
+			size_t len;
+		};
+		static const uint8_t kF1[] = {0x41, 0x83, 0xbc, 0x24, 0xec, 0x03, 0x00, 0x00, 0x20, 0x0f, 0x85, 0x69, 0x01, 0x00, 0x00};
+		static const uint8_t kR1[] = {0x41, 0xf6, 0x84, 0x24, 0xec, 0x03, 0x00, 0x00, 0xa0, 0x0f, 0x84, 0x69, 0x01, 0x00, 0x00};
+		static const uint8_t kF2[] = {0x41, 0x83, 0xbe, 0xec, 0x03, 0x00, 0x00, 0x20, 0x75, 0x24};
+		static const uint8_t kR2[] = {0x41, 0xf6, 0x86, 0xec, 0x03, 0x00, 0x00, 0xa0, 0x74, 0x24};
+		static const uint8_t kF3[] = {0x41, 0x83, 0xbc, 0x24, 0xec, 0x03, 0x00, 0x00, 0x20, 0x0f, 0x85, 0xf6, 0x00, 0x00, 0x00};
+		static const uint8_t kR3[] = {0x41, 0xf6, 0x84, 0x24, 0xec, 0x03, 0x00, 0x00, 0xa0, 0x0f, 0x84, 0xf6, 0x00, 0x00, 0x00};
+		static const DscPatch kPatches[] = {
+			{"setupDsc", kF1, kR1, sizeof(kF1)},
+			{"createStream", kF2, kR2, sizeof(kF2)},
+			{"sendDscEnable", kF3, kR3, sizeof(kF3)},
+		};
+		for (const auto &p : kPatches) {
+			bool hit = false;
+			for (size_t off = 0; off + p.len <= size; off++) {
+				if (!memcmp(base + off, p.find, p.len)) {
+					if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
+						memcpy(base + off, p.repl, p.len);
+						MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+						LOG("edp-dsc: patched %s @+%zx", p.name, off);
+						hit = true;
+					} else {
+						LOG("edp-dsc: setKernelWriting failed for %s", p.name);
+					}
+					break;
+				}
+			}
+			if (!hit)
+				LOG("edp-dsc: %s pattern not found", p.name);
+		}
 	}
 	gGetMyLink = patcher.solveSymbol(index, "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer9getMyLinkEh", address, size);
 	patcher.clearError();

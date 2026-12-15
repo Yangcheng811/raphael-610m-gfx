@@ -14,7 +14,40 @@ namespace {
 
 mach_vm_address_t orgPopulateMemorySize, orgHWMemInit, orgInitVRAMInfo, orgEnableAllocations,
 	orgSetReservedVRAMOffset, orgUpdateHWInfoClocks, orgShouldAllocScanoutDcc, orgCollectStb, orgSdmaReset, orgResetHardware, orgPageOnOff, orgDoStretch, orgDoClear, orgDoExpand,
-	orgAccelSubmitCommands;
+	orgAccelSubmitCommands, orgAllocateLargeBlocks, gAllocateNonContiguousByType, gAllocPhysicalStart, gAllocPhysicalEnd;
+bool gAllocLowOnly;
+uint32_t gAllocLowEvents, gAllocLowSuccesses;
+
+using FnAllocateLargeBlocks = bool (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, bool);
+using FnAllocateByType = bool (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, bool, bool, uint64_t, uint32_t, uint32_t);
+
+// Ported from wzh4869/Radeon-680M-Hackintosh (alloclow/allocboth):
+// On small UMA (512 MB / 1 GB), AMDHWMemory::allocateLargeBlocks only retries in the upper non-BAR0
+// VRAM range and fails with "AMD ERROR! Failed to allocate" even when the lower 256 MB BAR0 range has
+// ample free space. When called from AMDRadeonX6000_AMDAccelVidMemory::allocPhysical() with lower VRAM
+// allowed (!skipFirstType0), retry non-contiguously across the combined full VRAM range (type 2, or
+// low-only type 0 with -rmballoclowonly). Opt-out: -rmbnoalloclow.
+bool wrapAllocateLargeBlocks(uint64_t self, uint64_t element, uint64_t size, uint64_t alignment,
+	uint64_t block, uint32_t originator, uint32_t operation, bool skipFirstType0) {
+	auto caller = reinterpret_cast<mach_vm_address_t>(__builtin_return_address(0));
+	bool result = reinterpret_cast<FnAllocateLargeBlocks>(orgAllocateLargeBlocks)(
+		self, element, size, alignment, block, originator, operation, skipFirstType0);
+	if (result || !gAllocateNonContiguousByType || skipFirstType0 || size <= block || (block & (block - 1)))
+		return result;
+	if (caller < gAllocPhysicalStart || caller >= gAllocPhysicalEnd)
+		return false;
+	auto total = __atomic_add_fetch(&gAllocLowEvents, 1, __ATOMIC_RELAXED);
+	auto rounded = (size + block - 1) & ~(block - 1);
+	uint32_t retryType = gAllocLowOnly ? 0u : 2u;
+	bool ok = reinterpret_cast<FnAllocateByType>(gAllocateNonContiguousByType)(
+		self, element, rounded, alignment, retryType, false, false, block, originator, operation);
+	auto succ = ok ? __atomic_add_fetch(&gAllocLowSuccesses, 1, __ATOMIC_RELAXED)
+	               : __atomic_load_n(&gAllocLowSuccesses, __ATOMIC_RELAXED);
+	if (!(total & (total - 1)) || total <= 4)
+		LOG("alloclow: retry #%u size=%llu rounded=%llu block=%llu type=%u -> %s (saved=%u)",
+		    total, size, rounded, block, retryType, ok ? "OK" : "fail", succ);
+	return ok;
+}
 
 uint64_t q(uint64_t obj, uint32_t off) { return *reinterpret_cast<uint64_t *>(obj + off); }
 
@@ -987,12 +1020,18 @@ void submitScanThread(void *, wait_result_t) {
 		bool newGcvFlt = flt && flt != 0xFFFFFFFF && flt != lastFault;
 		bool newMmFlt = mmFlt && mmFlt != 0xFFFFFFFF && mmFlt != lastMmFault;
 		if (newGcvFlt || newMmFlt) {
+			static uint32_t faultDumps = 0;
 			if (newGcvFlt)
 				lastFault = flt;
 			if (newMmFlt)
 				lastMmFault = mmFlt;
 			logGpuHealth("vmfault");
 			mmhubDump("vmfault");
+			if (newGcvFlt && faultDumps++ < 2) {
+				uint64_t fPage = (static_cast<uint64_t>(mmioRead(0x1260 + 0x15ca) & 0xF) << 32) |
+				                 mmioRead(0x1260 + 0x15c9);
+				vmFaultDump(flt, fPage);
+			}
 			diskLogSync(50);
 		}
 		// Once a second: IH ring0 read/write pointers (does the GPU still post interrupts, does the
@@ -1141,6 +1180,36 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
 		{"__ZN35AMDRadeonX6000_AMDAtomicBlitManager8doExpandEP15_UBM_EXPANDINFOPK11ABM_OPTIONS", wrapUbmOp<&orgDoExpand, 'E'>, orgDoExpand},
 	};
 	route(patcher, index, address, size, reqs, arrsize(reqs));
+	if (!checkKernelArgument("-rmbnoalloclow")) {
+		gAllocLowOnly = checkKernelArgument("-rmballoclowonly");
+		gAllocPhysicalStart = patcher.solveSymbol(index,
+			"__ZN32AMDRadeonX6000_AMDAccelVidMemory13allocPhysicalEv", address, size);
+		patcher.clearError();
+		auto deallocPhys = patcher.solveSymbol(index,
+			"__ZN32AMDRadeonX6000_AMDAccelVidMemory15deallocPhysicalEv", address, size);
+		patcher.clearError();
+		gAllocPhysicalEnd = (deallocPhys > gAllocPhysicalStart && deallocPhys - gAllocPhysicalStart <= 0x2000)
+			? deallocPhys : (gAllocPhysicalStart ? gAllocPhysicalStart + 0x500 : 0);
+		gAllocateNonContiguousByType = patcher.solveSymbol(index,
+			"__ZN26AMDRadeonX6000_AMDHWMemory21allocateNonContiguousEP16AMDMemoryElementyy28_eAMD_MEMORY_ALLOCATION_TYPEbby15_eOP_ORIGINATOR9_eOP_TYPE",
+			address, size);
+		patcher.clearError();
+		if (gAllocPhysicalStart && gAllocateNonContiguousByType) {
+			KernelPatcher::RouteRequest allocReq {
+				"__ZN26AMDRadeonX6000_AMDHWMemory19allocateLargeBlocksEP16AMDMemoryElementyyy15_eOP_ORIGINATOR9_eOP_TYPEb",
+				wrapAllocateLargeBlocks, orgAllocateLargeBlocks};
+			bool ok = patcher.routeMultiple(index, &allocReq, 1, address, size);
+			patcher.clearError();
+			LOG("alloclow: %s (type=%u, allocPhysical +%llx..+%llx)",
+			    ok ? "installed" : "FAILED", gAllocLowOnly ? 0u : 2u,
+			    gAllocPhysicalStart - address, gAllocPhysicalEnd - address);
+		} else {
+			LOG("alloclow: skipped (symbols missing: phys=%d noncontig=%d)",
+			    gAllocPhysicalStart != 0, gAllocateNonContiguousByType != 0);
+		}
+	} else {
+		LOG("alloclow: disabled (-rmbnoalloclow)");
+	}
 	if (checkKernelArgument("-rmbnosubmit")) {
 		KernelPatcher::RouteRequest req {"__ZN30AMDRadeonX6000_AMDAccelChannel14submitCommandsEP24IOAccelCommandDescriptor",
 			wrapAccelSubmitCommands, orgAccelSubmitCommands};

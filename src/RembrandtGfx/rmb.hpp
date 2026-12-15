@@ -156,6 +156,7 @@ void gartRestore(const char *when);
 // Drops the vmware-svga IONDRVFramebuffer's system-sleep veto (guest ACPI S3).
 void sleepRoute(KernelPatcher &patcher);
 void usb4SleepStart();
+void vmFaultDump(uint32_t status, uint64_t faultPage);  // vmwatch.cpp: walk + dump around first GFX VM fault
 void umdRoute(KernelPatcher &patcher);
 void nvCopyPatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: NullMoth copy loop
 void nvRemovablePatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: mark NVAccel isRemovable=1

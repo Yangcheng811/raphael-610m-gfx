@@ -649,6 +649,18 @@ void mmhubDump(const char *why) {
 	LOG("mmhub: %s: enabled contexts%s", why, n ? buf : " none");
 }
 
+void vmFaultDump(uint32_t status, uint64_t faultPage) {
+	if (!mmioAvailable())
+		return;
+	uint32_t vmid = (status >> 20) & 0xF;
+	walk(status, faultPage, true);
+	if (vmid && faultPage >= 0x20) {
+		walk(status, faultPage - 0x20, true);
+		dumpGpuVa("flt-prev", vmid, (faultPage - 0x20) << 12, 16);
+		dumpGpuVa("flt-tail", vmid, (faultPage - 1) << 12, 16);
+	}
+}
+
 void dumpTopology() {
 	if (mmioAvailable())
 		dumpTopologyImpl();

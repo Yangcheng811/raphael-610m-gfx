@@ -1,37 +1,46 @@
 # raphael-610m-gfx
 
-macOS graphics/display Lilu plugin (`RembrandtGfx`) ported for **AMD Raphael Radeon 610M (`1002:164e`)** iGPUs.
+macOS graphics/display Lilu plugin (`RembrandtGfx`) ported for **AMD Raphael Radeon 610M (`1002:164e`, GC 10.3.6 / 2-CU RDNA 2)** iGPUs.
 
-Forked from [caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh) (which ported Apple's Navi 23 driver stack to Rembrandt / Radeon 680M).
+Forked from [caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh) (which ported Apple's Navi 23 driver stack to Rembrandt / Radeon 680M), with additional 2-CU Raphael fixes inspired by RLuf's 610M patches and `wzh4869/Radeon-680M-Hackintosh`.
+
+> [!CAUTION]
+> **`v0.1.0-alpha` 存在严重 Bug（请勿使用） / `v0.1.0-alpha` has severe bugs — DO NOT USE**
+>
+> `v0.1.0-alpha` suffers from `collect_stb` 40 s `WindowServer` watchdog deadlocks (gray screen), `MacBookPro16,1` `displaypolicyd` GMUX boot black screens, 2-CU `GE_PC_ALLOC` System Settings freezes / `?` icons, and missing low-VRAM fallback. Please upgrade directly to **`v1.0.0`**!
 
 Tested on:
 - **Laptop**: Lenovo ThinkBook 16p 2025 G6 ADR (AMD Ryzen 9 8945HX)
-- **iGPU**: AMD Radeon 610M (`1002:164e`, spoofed as `0x73ff` RX 6600)
-- **dGPU**: NVIDIA GeForce RTX 5060 Laptop GPU (`10de:2d59`, NullMoth 3.1)
-- **OS**: macOS 26.7.4 (`25G422`, OpenCore `MacPro7,1`)
+- **iGPU**: AMD Radeon 610M (`1002:164e`, spoofed as `0x73ff` RX 6600, Metal 3)
+- **dGPU**: NVIDIA GeForce RTX 5060 Laptop GPU (`10de:2d59`, NullMoth 3.1 / 3.4.1, Metal 4)
+- **OS**: macOS 26.7.4 (`25G422`, OpenCore `MacBookPro16,1`)
+- **Full EFI & User Guide**: [Yangcheng811/ThinkBook-16p-2025-G6-ADR-Hackintosh (`igpu-610m-rembrandtgfx`)](https://github.com/Yangcheng811/ThinkBook-16p-2025-G6-ADR-Hackintosh/tree/igpu-610m-rembrandtgfx)
 
-## Current Progress (`v0.1.0-alpha`)
+## Release `v1.0.0` Highlights
 
 ### Working
-- **Radeon 610M bring-up & Metal acceleration**: `AMDRadeonX6000` + `AMDRadeonX6000Framebuffer` + `HWLibs` run on Raphael via IP discovery normalization (`NBIO 7.3 -> 7.2`, `SMUIO 13.0.10 -> 13.0.1`, `MMHUB 2.4 -> 2.3`, `ATHUB 2.4.1 -> 2.4.0`, `UMC 9.5 -> 8.11`, `SDMA 5.2.6 -> 5.2.3`, `GC 10.3.6 -> 10.3.3`, `VCN 3.1.2 -> 3.1.1`, `DCN 3.1.5 -> 3.1.2`), `UTCL2` bypass skip, CPU-side GART copy replacement for PIO CP_DMA, PowerPlay clock fallback, and scanout DCC disable.
-- **SMU 13.0.5 & VBIOSSMC SMN mailboxes**: Implemented indirect SMN mailbox access (`PCIE_INDEX2` / `PCIE_DATA2`) for Raphael SMU 13.0.5 (`0x03b10508` / `0x03b10984` / `0x03b10988`) and VBIOSSMC (`0x03b1050c` / `0x03b10994` / `0x03b10998`), plus `DisallowZstatesEntry`.
-- **Firmware filtering**: Skips Navi 23-only microcodes (`CP_MES`, `MES_STACK`, `RLC_P`) and retargets `psp+0x3590` (`AutoLoadFwIndex`) so `GFX_CMD_ID_AUTOLOAD_RLC` completes cleanly.
-- **DarkWake ~21 s blackout fix**: Clamshell-sleep block in `src/RembrandtGfx/sleep.cpp` prevents unintended `DarkWake` / `setOutputPowerState(1)` panel blackouts.
-- **Early boot log safety**: Delayed `disklog` file open past early cryptex/root mount switches (`src/RembrandtGfx/disklog.cpp`).
-- **Coexistence with RTX 5060 (NullMoth 3.1)**: Verified `NVRM-xnu` / `NVAccel` initialization (`nvfb=1 nvaccel=1 nvfbheads=4 -nvkmsnosmooth nmxaudio=2`).
+- **Radeon 610M bring-up & Metal 3 acceleration**: `AMDRadeonX6000` + `AMDRadeonX6000Framebuffer` + `HWLibs` run on Raphael via IP discovery normalization (`NBIO 7.3 -> 7.2`, `SMUIO 13.0.10 -> 13.0.1`, `MMHUB 2.4 -> 2.3`, `ATHUB 2.4.1 -> 2.4.0`, `UMC 9.5 -> 8.11`, `SDMA 5.2.6 -> 5.2.3`, `GC 10.3.6 -> 10.3.3`, `VCN 3.1.2 -> 3.1.1`, `DCN 3.1.5 -> 3.1.2`), `UTCL2` bypass skip, CPU-side GART copy replacement for PIO `CP_DMA`, PowerPlay clock fallback, and scanout DCC disable.
+- **Native 240 Hz + ProMotion (60–240 Hz VRR) via eDP DSC**: Enables eDP Display Stream Compression (`DSC`) and PMFW `dispclk` boost for high-refresh internal panels.
+- **`MacBookPro16,1` `displaypolicyd` GMUX bypass** (`umdpatch.cpp`, opt-out `-rmbnodpdpatch`): Bypasses `/usr/libexec/displaypolicyd`'s GMUX board-id table lookup at runtime (`cs_validate_page/range`) so `MacBookPro16,1` SMBIOS boots cleanly without backlight-on black screen while keeping native Battery Low Power Mode and 240 Hz ProMotion working.
+- **2-CU `GE_PC_ALLOC 0x3ff -> 0x7e` fix for both Metal & OpenGL** (`umdpatch.cpp`, opt-out `-rmbnopcalloc7e`): Disables parameter-cache oversubscription in both `AMDRadeonX6000MTLDriver` (`amdMtl_GFX10_InitStaticHwRegs`) and `AMDRadeonX6000GLDriver` (`_glrAMD_GFX10_InitGfxHwRegs`), eliminating 2-CU wave-launch hangs, desktop freezes, and `?` icons in System Settings.
+- **`alloclow / allocboth` VRAM allocation fallback** (`probe.cpp`, opt-out `-rmbnoalloclow`, low-only `-rmballoclowonly`): Ported from `wzh4869/Radeon-680M-Hackintosh` with version-independent symbol resolution; retries failed `AMDHWMemory::allocateLargeBlocks` calls from `AMDAccelVidMemory::allocPhysical()` across the combined full VRAM range (including lower 256 MB BAR0), drastically reducing small-UMA allocation stalls.
+- **Native Dual-GPU display in About This Mac** (`umdpatch.cpp`, opt-out `-rmbnoaboutdualgpu`): Zero-disk-modification `cs_validate_page/range` patch for `System Information.app` and `AboutExtension.appex` (`-[SPInfoDisplayList init]`), allowing macOS to natively display both the primary iGPU (`AMD Radeon 610M`) and the headless discrete GPU (`NVIDIA GeForce RTX 5060 Laptop GPU`) in **About This Mac** and **System Settings → General → About**.
+- **`collect_stb` 40 s `WindowServer` watchdog deadlock fix** (`probe.cpp`, opt-out `-rmballowstb`): Prevents unmatched Raphael STB register polling from locking `AMDRadeonX6000_AMDAccelEventMachine`.
+- **SMU 13.0.5 & VBIOSSMC SMN mailboxes**: Indirect SMN mailbox access (`PCIE_INDEX2` / `PCIE_DATA2`) plus `DisallowZstatesEntry`.
+- **Dual-GPU coexistence with RTX 5060 (NullMoth 3.1 / 3.4.1)**: Marks 610M `isLowPower = true` (opt-out `-rmbnoigpulowpower`) and NullMoth `NVAccel` `isRemovable = true` so Metal workloads prefer the 8 GB RTX 5060 while `WindowServer` drives the built-in eDP display on 610M.
 
-### Known Issues (Under Investigation)
-1. **Gray screen / `WindowServer` watchdog timeout in `collect_stb`** *(root cause identified, fix pending)*:
-   - When `IOAccelEventMachine2::hardwareErrorEvent()` runs `AMDRadeonX6000_AMDNavi23Hardware::collect_stb(AmdStbInfo*)`, unmatched STB registers (`0xecc182` / `0xecc183`) loop beyond `0x7ff` entries where the branch skips re-reading `0xecc182`, causing `AMDRadeonX6000_AMDAccelEventMachine` to spin in kernel mode holding the event machine mutex until WindowServer hits a 40 s watchdog timeout.
-   - Planned next-version fix: hook `collect_stb` in `src/RembrandtGfx/probe.cpp` to return `false` (confirmed safe in `AMDRTHardware::writeSTBDiagnosisReport` teardown), eliminating the deadlock and letting `getHardwareDiagnosisReport` log the underlying GPU error.
-2. **1024 MB UMA VRAM exhaustion (`AMD ERROR! Failed to allocate`)**:
-   - BIOS provides `FB: 1024 MB, Aper: 256 MB` (`ResizeAppleGpuBars = 10` does not resize the iGPU aperture beyond BIOS limits). High-DPI WindowServer / Electron / Metal workloads can exhaust the 1024 MB pool (`free memory remaining -> 0`).
-3. **Minimum brightness blackout**:
-   - Lowering internal panel brightness all the way down still turns the backlight off completely on the iGPU path.
-4. **Full sleep / S3**:
-   - Currently tested with sleep-bypass boot-args (`-rmbnosleep -rmbnodispsleep -rmbnousb4sleep -rmbnohalt -rmbnomode2`).
-5. **`nvcopy` / About This Mac dGPU**:
-   - `nvcopy` pattern targets NullMoth 2.6.3 and cleanly skips patching on NullMoth 3.1; About This Mac does not list the NullMoth RTX 5060 despite active `NVAccel`.
+### Known Hardware / Platform Limitations
+1. **Small UMA VRAM + 2-CU shader budget**: `WindowServer` on macOS must run on the GPU physically wired to the built-in display (610M in Hybrid mode). With 512 MB–1 GB BIOS UMA and many open HiDPI windows (or live video wallpapers at 240 Hz), 610M's 2 CUs and small VRAM pool can still cause animation stutter. Recommend **1 GB UMA minimum** (2 GB on 32 GB RAM machines), **120 Hz** refresh rate, static wallpaper, or using BIOS **Discrete GPU Direct** mode if full RTX 5060 desktop animation performance is desired.
+2. **Minimum brightness blackout**: Lowering internal panel brightness all the way down turns the backlight off completely on the iGPU path.
+3. **Full ACPI S3 sleep**: Lenovo ThinkBook 16p G6 ADR BIOS only exposes S0ix Modern Standby (no ACPI S3); keep sleep-bypass boot-args (`-rmbnosleep -rmbnodispsleep -rmbnousb4sleep -rmbnohalt -rmbnomode2`) and use Display Sleep only.
+
+## Useful Boot Arguments
+- `-rmbnodisklog`: Disable `/private/var/log/rmb-msgbuf.log` periodic kernel `fsync` logging (recommended for daily use).
+- `-rmbnoaboutdualgpu`: Disable the About This Mac dual-GPU display patch.
+- `-rmbnoalloclow` / `-rmballoclowonly`: Disable or restrict the `alloclow` VRAM retry fallback.
+- `-rmbnodpdpatch`: Disable the `displaypolicyd` GMUX bypass patch.
+- `-rmbnopcalloc7e`: Disable the 2-CU `GE_PC_ALLOC` Metal/GL patch.
+- `-rmbnoigpulowpower`: Disable marking 610M as `isLowPower = true`.
 
 ## Building
 

@@ -6,6 +6,9 @@
 #include "rmb.hpp"
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSObject.h>
+#include <libkern/sysctl.h>
+#include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 extern "C" unsigned int ml_phys_read_64(addr64_t paddr64);
 
 volatile bool gKiqSleepSkip;
@@ -14,9 +17,82 @@ namespace {
 
 mach_vm_address_t orgPopulateMemorySize, orgHWMemInit, orgInitVRAMInfo, orgEnableAllocations,
 	orgSetReservedVRAMOffset, orgUpdateHWInfoClocks, orgShouldAllocScanoutDcc, orgCollectStb, orgSdmaReset, orgResetHardware, orgPageOnOff, orgDoStretch, orgDoClear, orgDoExpand,
-	orgAccelSubmitCommands, orgAllocateLargeBlocks, gAllocateNonContiguousByType, gAllocPhysicalStart, gAllocPhysicalEnd;
+	orgAccelSubmitCommands, orgAllocateLargeBlocks, gAllocateNonContiguousByType, gAllocPhysicalStart, gAllocPhysicalEnd,
+	orgIOAccelAllocMemory;
+volatile uint64_t gAmdAccel;
+int gGttOverflow, gGttMinKb = 64, gGttHooked;
+uint32_t gGttRouted, gGttRoutedMb, gGttSkipped, gGttFails;
+uint64_t gGttRoutedBytes;
+SYSCTL_INT(_debug, OID_AUTO, rmb_gttoverflow, CTLFLAG_RW | CTLFLAG_KERN, &gGttOverflow, 0,
+	"RembrandtGfx small-UMA GTT overflow via IOAccelResource2::fallback (0=off, 1=0x40, 2=0x40+0xc0)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_min_kb, CTLFLAG_RW | CTLFLAG_KERN, &gGttMinKb, 0,
+	"RembrandtGfx GTT overflow min resource size in KB (default 64)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_hooked, CTLFLAG_RD | CTLFLAG_KERN, &gGttHooked, 0,
+	"RembrandtGfx IOAccelResource2::allocMemory hook installed (0/1)");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_routed, CTLFLAG_RD | CTLFLAG_KERN, &gGttRouted, 0,
+	"RembrandtGfx resources routed to GTT SysMemory");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_routed_mb, CTLFLAG_RD | CTLFLAG_KERN, &gGttRoutedMb, 0,
+	"RembrandtGfx cumulative MB routed to GTT SysMemory");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skipped, CTLFLAG_RD | CTLFLAG_KERN, &gGttSkipped, 0,
+	"RembrandtGfx resources kept in VRAM carve-out");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_fails, CTLFLAG_RD | CTLFLAG_KERN, &gGttFails, 0,
+	"RembrandtGfx fallback() failures");
+
+using FnIOAccelAllocMemory = bool (*)(uint64_t, uint64_t);
+
+// On small BIOS UMA (512 MB / 1 GB), 610M shares DDR5 with the CPU and already has a 6 GB GART
+// pool while VRAM carve-out thrashing causes >1M allocateLargeBlocks failures and multi-second
+// synchronous eviction stalls. Route eligible non-scanout AMD resources (where Apple's own
+// canFallback bit res+0xe & 1 is set and displayable bit res+0x1b8 & 0x20 is clear) to GTT
+// IOAccelSysMemory immediately via AMDAccelResource::fallback() (vtable+0x1a0), leaving RTX 5060
+// (other accelerators) and all scanout/displayable surfaces completely untouched.
+bool wrapIOAccelAllocMemory(uint64_t res, uint64_t shared) {
+	bool ok = reinterpret_cast<FnIOAccelAllocMemory>(orgIOAccelAllocMemory)(res, shared);
+	int mode = __atomic_load_n(&gGttOverflow, __ATOMIC_RELAXED);
+	if (!ok || mode <= 0 || !res)
+		return ok;
+	uint64_t amdAccel = __atomic_load_n(&gAmdAccel, __ATOMIC_ACQUIRE);
+	if (!amdAccel || *reinterpret_cast<uint64_t *>(res + 0x18) != amdAccel)
+		return ok;
+	uint8_t rtype = *reinterpret_cast<uint8_t *>(res + 0x14);
+	if (rtype != 0x40 && !(mode >= 2 && rtype == 0xc0))
+		return ok;
+	uint8_t flags0e = *reinterpret_cast<uint8_t *>(res + 0xe);
+	uint8_t flags1b8 = *reinterpret_cast<uint8_t *>(res + 0x1b8);
+	uint64_t mem = *reinterpret_cast<uint64_t *>(res + 0x88);
+	uint64_t map = *reinterpret_cast<uint64_t *>(res + 0x40);
+	uint64_t sz = *reinterpret_cast<uint64_t *>(res + 0xc8);
+	int minKb = __atomic_load_n(&gGttMinKb, __ATOMIC_RELAXED);
+	uint64_t minBytes = minKb > 0 ? (static_cast<uint64_t>(minKb) << 10) : 0;
+	if (!mem || !(*reinterpret_cast<uint8_t *>(mem + 0xc) & 0x4) ||
+	    !(flags0e & 0x1) || (flags1b8 & 0x20) || map != 0 || sz < minBytes) {
+		__atomic_add_fetch(&gGttSkipped, 1, __ATOMIC_RELAXED);
+		return ok;
+	}
+	auto vt = *reinterpret_cast<void ***>(res);
+	auto fallbackFn = reinterpret_cast<bool (*)(uint64_t)>(vt[0x1a0 / sizeof(void *)]);
+	if (fallbackFn(res)) {
+		auto n = __atomic_add_fetch(&gGttRouted, 1, __ATOMIC_RELAXED);
+		uint64_t totalB = __atomic_add_fetch(&gGttRoutedBytes, sz, __ATOMIC_RELAXED);
+		__atomic_store_n(&gGttRoutedMb, static_cast<uint32_t>(totalB >> 20), __ATOMIC_RELAXED);
+		if (n <= 8 || !(n & (n - 1)))
+			LOG("gttoverflow: #%u type=%#x sz=%llu KB -> GTT SysMem (total=%llu MB)",
+			    n, rtype, sz >> 10, totalB >> 20);
+	} else {
+		__atomic_add_fetch(&gGttFails, 1, __ATOMIC_RELAXED);
+	}
+	return ok;
+}
 bool gAllocLowOnly;
-uint32_t gAllocLowEvents, gAllocLowSuccesses;
+uint32_t gAllocLowEvents, gAllocLowSuccesses, gAllocLargeCalls, gAllocLargeFails;
+SYSCTL_UINT(_debug, OID_AUTO, rmb_alloclow_events, CTLFLAG_RD | CTLFLAG_KERN, &gAllocLowEvents, 0,
+	"RembrandtGfx alloclow retry attempts");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_alloclow_ok, CTLFLAG_RD | CTLFLAG_KERN, &gAllocLowSuccesses, 0,
+	"RembrandtGfx alloclow retry successes");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_alloclarge_calls, CTLFLAG_RD | CTLFLAG_KERN, &gAllocLargeCalls, 0,
+	"RembrandtGfx allocateLargeBlocks total calls");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_alloclarge_fails, CTLFLAG_RD | CTLFLAG_KERN, &gAllocLargeFails, 0,
+	"RembrandtGfx allocateLargeBlocks final failures");
 
 using FnAllocateLargeBlocks = bool (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, bool);
 using FnAllocateByType = bool (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, bool, bool, uint64_t, uint32_t, uint32_t);
@@ -30,17 +106,23 @@ using FnAllocateByType = bool (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32
 bool wrapAllocateLargeBlocks(uint64_t self, uint64_t element, uint64_t size, uint64_t alignment,
 	uint64_t block, uint32_t originator, uint32_t operation, bool skipFirstType0) {
 	auto caller = reinterpret_cast<mach_vm_address_t>(__builtin_return_address(0));
+	__atomic_add_fetch(&gAllocLargeCalls, 1, __ATOMIC_RELAXED);
 	bool result = reinterpret_cast<FnAllocateLargeBlocks>(orgAllocateLargeBlocks)(
 		self, element, size, alignment, block, originator, operation, skipFirstType0);
-	if (result || !gAllocateNonContiguousByType || skipFirstType0 || size <= block || (block & (block - 1)))
-		return result;
-	if (caller < gAllocPhysicalStart || caller >= gAllocPhysicalEnd)
+	if (result)
+		return true;
+	if (!gAllocateNonContiguousByType || skipFirstType0 || size <= block || (block & (block - 1)) ||
+	    caller < gAllocPhysicalStart || caller >= gAllocPhysicalEnd) {
+		__atomic_add_fetch(&gAllocLargeFails, 1, __ATOMIC_RELAXED);
 		return false;
+	}
 	auto total = __atomic_add_fetch(&gAllocLowEvents, 1, __ATOMIC_RELAXED);
 	auto rounded = (size + block - 1) & ~(block - 1);
 	uint32_t retryType = gAllocLowOnly ? 0u : 2u;
 	bool ok = reinterpret_cast<FnAllocateByType>(gAllocateNonContiguousByType)(
 		self, element, rounded, alignment, retryType, false, false, block, originator, operation);
+	if (!ok)
+		__atomic_add_fetch(&gAllocLargeFails, 1, __ATOMIC_RELAXED);
 	auto succ = ok ? __atomic_add_fetch(&gAllocLowSuccesses, 1, __ATOMIC_RELAXED)
 	               : __atomic_load_n(&gAllocLowSuccesses, __ATOMIC_RELAXED);
 	if (!(total & (total - 1)) || total <= 4)
@@ -210,7 +292,14 @@ uint64_t wrapCollectStb(uint64_t self, uint64_t info, uint64_t c, uint64_t d, ui
 		return r;                                                                            \
 	}
 
-PROBE_TRACE(AccelPowerUpHW)
+mach_vm_address_t org_AccelPowerUpHW;
+uint64_t wrap_AccelPowerUpHW(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+	__atomic_store_n(&gAmdAccel, a, __ATOMIC_RELEASE);
+	LOG(">> AccelPowerUpHW(%llx, %llx) [amdAccel=%llx]", b, c, a);
+	auto r = reinterpret_cast<Fn6>(org_AccelPowerUpHW)(a, b, c, d, e, f);
+	LOG("<< AccelPowerUpHW = %llx", r);
+	return r;
+}
 // AMDGFX10Hardware::initHWInfo (run before powerUp) builds the chip description user space gets:
 // +0x40, +0x64 SE count, +0x68, +0x6c SH per SE, +0x70 u32 CU masks [se][2], +0xa8, +0xf8 u64
 // masks, +0x158.. copies. Dump it to see what the Metal driver is told about Rembrandt.
@@ -1181,6 +1270,14 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
 	};
 	route(patcher, index, address, size, reqs, arrsize(reqs));
 	if (!checkKernelArgument("-rmbnoalloclow")) {
+		static bool allocSysctlReg;
+		if (!allocSysctlReg) {
+			allocSysctlReg = true;
+			sysctl_register_oid(&sysctl__debug_rmb_alloclow_events);
+			sysctl_register_oid(&sysctl__debug_rmb_alloclow_ok);
+			sysctl_register_oid(&sysctl__debug_rmb_alloclarge_calls);
+			sysctl_register_oid(&sysctl__debug_rmb_alloclarge_fails);
+		}
 		gAllocLowOnly = checkKernelArgument("-rmballoclowonly");
 		gAllocPhysicalStart = patcher.solveSymbol(index,
 			"__ZN32AMDRadeonX6000_AMDAccelVidMemory13allocPhysicalEv", address, size);
@@ -1235,4 +1332,34 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
 		LOG("submitscan: page-table census around the first user command buffer");
 	}
 	LOG("accel probes installed");
+}
+
+void probeRouteIOAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	int argMode = 0;
+	if (PE_parse_boot_argn("rmbgttoverflow", &argMode, sizeof(argMode)))
+		gGttOverflow = (argMode >= 0 && argMode <= 2) ? argMode : 0;
+	else if (checkKernelArgument("-rmbgttoverflow"))
+		gGttOverflow = 1;
+	int argMinKb = 64;
+	if (PE_parse_boot_argn("rmbgttminkb", &argMinKb, sizeof(argMinKb)) && argMinKb >= 0)
+		gGttMinKb = argMinKb;
+	static bool gttSysctlReg;
+	if (!gttSysctlReg) {
+		gttSysctlReg = true;
+		sysctl_register_oid(&sysctl__debug_rmb_gttoverflow);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_min_kb);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_hooked);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_routed);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_routed_mb);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_skipped);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_fails);
+	}
+	KernelPatcher::RouteRequest req {
+		"__ZN16IOAccelResource211allocMemoryEP14IOAccelShared2",
+		wrapIOAccelAllocMemory, orgIOAccelAllocMemory};
+	bool ok = patcher.routeMultiple(index, &req, 1, address, size);
+	patcher.clearError();
+	gGttHooked = ok ? 1 : 0;
+	LOG("gttoverflow: IOAccelResource2::allocMemory %s (mode=%d, minKb=%d)",
+	    ok ? "hooked" : "FAILED", gGttOverflow, gGttMinKb);
 }

@@ -7,6 +7,10 @@
 
 #include "rmb.hpp"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <libkern/sysctl.h>
+#include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 
 namespace {
 
@@ -19,11 +23,17 @@ namespace {
 constexpr uint32_t MP1Base = 0x16000;
 uint32_t RegMsg = MP1Base + 0xeae142, RegArg = MP1Base + 0xeae262, RegResp = MP1Base + 0xeae261;
 bool gUseSmn = true;  // Raphael SMN mailbox accessed via PCIE_INDEX2/PCIE_DATA2
+IOLock *gSmuLock;
+volatile bool gSmuReady;
+int gSmuSoftMinClk, gSmuHardMinClk;
 
 // Raphael SMU 13.0.5 message IDs (Linux smu_v13_0_5_ppsmc.h); updated if fallback to 13.0.1 triggers.
 uint32_t PPSMC_MSG_TestMessage = 0x01;
 uint32_t PPSMC_MSG_GetSmuVersion = 0x02;
+uint32_t PPSMC_MSG_SetSoftMinGfxclk = 0x08;
 uint32_t PPSMC_MSG_GfxDeviceDriverReset = 0x0A;
+uint32_t PPSMC_MSG_GetGfxclkFrequency = 0x0F;
+uint32_t PPSMC_MSG_SetHardMinGfxClk = 0x15;
 uint32_t PPSMC_MSG_DisallowGfxOff = 0x17;
 
 static uint32_t smuRead(uint32_t reg) {
@@ -48,9 +58,9 @@ bool waitResp(uint32_t &resp, int ms = 1000) {
 }
 
 // Returns the PMFW response (1 = OK); the result argument is read back into arg.
-uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+uint32_t sendMsgLocked(uint32_t msg, uint32_t &arg, int ms = 1000) {
 	uint32_t resp;
-	if (!waitResp(resp)) {
+	if (!waitResp(resp, ms)) {
 		LOG("smu: mailbox busy before msg %#x", msg);
 		return 0;
 	}
@@ -64,6 +74,58 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
 	arg = smuRead(RegArg);
 	return resp;
 }
+
+uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+	if (gSmuLock)
+		IOLockLock(gSmuLock);
+	uint32_t resp = sendMsgLocked(msg, arg, ms);
+	if (gSmuLock)
+		IOLockUnlock(gSmuLock);
+	return resp;
+}
+
+int sysctlGfxClk(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+	int mhz = -1;
+	if (gSmuReady && gUseSmn && !diskLogSleeping()) {
+		uint32_t arg = 0;
+		if (sendMsg(PPSMC_MSG_GetGfxclkFrequency, arg, 100) == 1)
+			mhz = static_cast<int>(arg);
+	}
+	return sysctl_handle_int(oidp, &mhz, 0, req);
+}
+
+int sysctlSetMinClk(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+	bool hard = arg2 != 0;
+	int val = hard ? gSmuHardMinClk : gSmuSoftMinClk;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (val != 0 && (val < 400 || val > 2200))
+		return EINVAL;
+	if (!gSmuReady || !gUseSmn || diskLogSleeping())
+		return EAGAIN;
+	uint32_t msg = hard ? PPSMC_MSG_SetHardMinGfxClk : PPSMC_MSG_SetSoftMinGfxclk;
+	uint32_t arg = static_cast<uint32_t>(val);
+	uint32_t resp = sendMsg(msg, arg, 200);
+	uint32_t cur = 0;
+	uint32_t rcur = sendMsg(PPSMC_MSG_GetGfxclkFrequency, cur, 100);
+	LOG("smu: %s(%d MHz) resp=%u arg=%#x; gfxclk now %u MHz (resp=%u)",
+	    hard ? "SetHardMinGfxClk" : "SetSoftMinGfxclk", val, resp, arg, cur, rcur);
+	if (resp != 1)
+		return EIO;
+	if (hard)
+		gSmuHardMinClk = val;
+	else
+		gSmuSoftMinClk = val;
+	return 0;
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, rmb_gfxclk, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_KERN,
+            nullptr, 0, sysctlGfxClk, "I", "RembrandtGfx live SMU GFXCLK (MHz)");
+SYSCTL_PROC(_debug, OID_AUTO, rmb_min_gfxclk, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN,
+            nullptr, 0, sysctlSetMinClk, "I", "RembrandtGfx SMU SetSoftMinGfxclk (0 or 400..2200 MHz)");
+SYSCTL_PROC(_debug, OID_AUTO, rmb_hardmin_gfxclk, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN,
+            nullptr, 1, sysctlSetMinClk, "I", "RembrandtGfx SMU SetHardMinGfxClk (0 or 400..2200 MHz)");
 
 uint8_t gContext[0x100];  // opaque handle handed back to TTL
 
@@ -127,6 +189,8 @@ uint64_t smuSwInit(uint64_t in, uint64_t out, uint64_t, uint64_t, uint64_t, uint
 	}
 	LOG("smu_sw_init: PMFW version %u.%u.%u (resp %u, smn=%d, msg=%#x)",
 		(arg >> 16) & 0xFF, (arg >> 8) & 0xFF, arg & 0xFF, resp, gUseSmn ? 1 : 0, RegMsg);
+	if (resp == 1)
+		gSmuReady = true;
 
 	// The APU keeps GC/SDMA/CP state across VM runs (and from the host driver): active HQDs, a wedged
 	// KIQ, latched errors. Reset the GFX engines the way Linux does on Rembrandt (yellow_carp_mode2_reset)
@@ -155,6 +219,16 @@ uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_
 		return 1;
 	// Keep GFX powered while the PSP/RLC/GC bring-up below us pokes its registers.
 	disableGfxOff("smu_hw_init");
+	if (gSmuReady && gUseSmn) {
+		int bootMin = 0;
+		if (PE_parse_boot_argn("rmbmingfxclk", &bootMin, sizeof(bootMin)) && bootMin >= 400 && bootMin <= 2200) {
+			uint32_t arg = static_cast<uint32_t>(bootMin);
+			auto resp = sendMsg(PPSMC_MSG_SetSoftMinGfxclk, arg, 200);
+			if (resp == 1)
+				gSmuSoftMinClk = bootMin;
+			LOG("smu_hw_init: rmbmingfxclk=%d MHz -> SetSoftMinGfxclk resp=%u arg=%#x", bootMin, resp, arg);
+		}
+	}
 	applyGcGolden();
 	startGoldenGuard();
 	dmubPollerStart();
@@ -210,6 +284,15 @@ void smuExitReset(const char *tag) {
 }
 
 void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	if (!gSmuLock)
+		gSmuLock = IOLockAlloc();
+	static bool sysctlReg;
+	if (!sysctlReg) {
+		sysctlReg = true;
+		sysctl_register_oid(&sysctl__debug_rmb_gfxclk);
+		sysctl_register_oid(&sysctl__debug_rmb_min_gfxclk);
+		sysctl_register_oid(&sysctl__debug_rmb_hardmin_gfxclk);
+	}
 	KernelPatcher::RouteRequest requests[] {
 		{"_smu_sw_init", smuSwInit},
 		{"_smu_hw_init", smuHwInit},

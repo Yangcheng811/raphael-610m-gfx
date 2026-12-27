@@ -19,6 +19,7 @@ static const char *pathAccel[] {"/System/Library/Extensions/AMDRadeonX6000.kext/
 static const char *pathHWServices[] {"/System/Library/Extensions/AMDRadeonX6000HWServices.kext/Contents/MacOS/AMDRadeonX6000HWServices"};
 static const char *pathBacklight[] {"/System/Library/Extensions/AppleBacklight.kext/Contents/MacOS/AppleBacklight"};
 static const char *pathPCI[] {"/System/Library/Extensions/IOPCIFamily.kext/Contents/MacOS/IOPCIFamily"};
+static const char *pathIOAccel[] {"/System/Library/Extensions/IOAcceleratorFamily2.kext/Contents/MacOS/IOAcceleratorFamily2"};
 static KernelPatcher::KextInfo kexts[] {
 	{"com.apple.kext.AMDRadeonX6000HWLibs", pathHWLibs, arrsize(pathHWLibs), {true}, {}, KernelPatcher::KextInfo::Unloaded},
 	{"com.apple.kext.AMDRadeonX6000Framebuffer", pathFB, arrsize(pathFB), {true}, {}, KernelPatcher::KextInfo::Unloaded},
@@ -26,9 +27,11 @@ static KernelPatcher::KextInfo kexts[] {
 	{"com.apple.kext.AMDRadeonX6000HWServices", pathHWServices, arrsize(pathHWServices), {true}, {}, KernelPatcher::KextInfo::Unloaded},
 	{"com.apple.driver.AppleBacklight", pathBacklight, arrsize(pathBacklight), {true}, {}, KernelPatcher::KextInfo::Unloaded},
 	{"com.apple.iokit.IOPCIFamily", pathPCI, arrsize(pathPCI), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+	{"com.apple.iokit.IOAcceleratorFamily2", pathIOAccel, arrsize(pathIOAccel), {true}, {}, KernelPatcher::KextInfo::Unloaded},
 };
 constexpr size_t BacklightIdx = 4;
 constexpr size_t PciIdx = 5;
+constexpr size_t IOAccelIdx = 6;
 static auto &kextHWLibs = kexts[0];
 
 // Only hook functions whose first instructions are position-independent: Lilu copies them into
@@ -1089,6 +1092,13 @@ static void scanKmods() {
 			auto size = gPatcher->updateRunningInfo(pci.loadIndex, kmod->address, kmod->size);
 			LOG("found %s, size %zx", pci.id, size);
 			routePciDevid(*gPatcher, pci.loadIndex, kmod->address, size);
+		}
+		auto &ioa = kexts[IOAccelIdx];
+		if (!hooked[IOAccelIdx] && !strncmp(kmod->name, ioa.id, KMOD_MAX_NAME) && kinfoReady(IOAccelIdx)) {
+			hooked[IOAccelIdx] = true;
+			auto size = gPatcher->updateRunningInfo(ioa.loadIndex, kmod->address, kmod->size);
+			LOG("found %s, size %zx", ioa.id, size);
+			probeRouteIOAccel(*gPatcher, ioa.loadIndex, kmod->address, size);
 		}
 	}
 }

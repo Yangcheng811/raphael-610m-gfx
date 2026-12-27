@@ -13,8 +13,13 @@ Tested on:
 - **Laptop**: Lenovo ThinkBook 16p 2025 G6 ADR (AMD Ryzen 9 8945HX)
 - **iGPU**: AMD Radeon 610M (`1002:164e`, spoofed as `0x73ff` RX 6600, Metal 3)
 - **dGPU**: NVIDIA GeForce RTX 5060 Laptop GPU (`10de:2d59`, NullMoth 3.1 / 3.4.1, Metal 4)
-- **OS**: macOS 26.7.4 (`25G422`, OpenCore `MacBookPro16,1`)
+- **OS**: macOS 26.7.5 (`25G450`, OpenCore `MacBookPro16,1`)
 - **Full EFI & User Guide**: [Yangcheng811/ThinkBook-16p-2025-G6-ADR-Hackintosh (`igpu-610m-rembrandtgfx`)](https://github.com/Yangcheng811/ThinkBook-16p-2025-G6-ADR-Hackintosh/tree/igpu-610m-rembrandtgfx)
+
+## Release `v1.1.0` Highlights (New!)
+- **Pure-EFI minimum brightness blackout fix for CSOT `MNG007DA6-2` (`0e77:1659`)** (`display.cpp`, opt-in `-rmbprobefloor`): Root-caused 0-step blackout (backlight lit, pixels dimmed to black) to `CoreDisplay` writing `brightness-probe = 0` → `linear-brightness-probe = 6590` → normalized `0` → `SetLinearBrightness(0)`. Clamps `brightness-probe` `0 -> 1` (`7405` → `0.013826` visible dim floor) strictly for panel `0e77:1659` only while `Otg0Control` & `Dp0VidStream` are active and no power-off is pending — zero interference with display sleep/DPMS/shutdown and zero user-space daemons needed. Exposes read-only telemetry sysctls (`debug.rmb_blp_*`) and optional `-rmbprobelog`.
+- **SMU 13.0.5 `GFXCLK` floor & live telemetry** (`smu.cpp`, boot-arg `rmbmingfxclk=1600`): Adds `PPSMC_MSG_GetGfxclkFrequency` / `SetSoftMinGfxclk` / `SetHardMinGfxClk` (`debug.rmb_gfxclk`, `debug.rmb_min_gfxclk`, `debug.rmb_hardmin_gfxclk`) and boot-time `rmbmingfxclk=<400..2200>` to prevent idle `600 MHz` ramp-up lag and make desktop interaction noticeably smoother on small-UMA systems.
+- **Small-UMA VRAM/GART diagnostics & opt-in GTT overflow hook** (`probe.cpp`, `kern_start.cpp`): Exposes live `debug.rmb_alloclow_*` / `debug.rmb_alloclarge_*` counters and installs an off-by-default (`debug.rmb_gttoverflow=0`) `IOAccelResource2::allocMemory` GTT overflow experiment (`rmbgttoverflow=1|2` or `sysctl`, strictly scoped to 610M non-scanout `canFallback` resources) for ongoing 512 MB / 1 GB UMA research.
 
 ## Release `v1.0.0` Highlights
 
@@ -30,11 +35,13 @@ Tested on:
 - **Dual-GPU coexistence with RTX 5060 (NullMoth 3.1 / 3.4.1)**: Marks 610M `isLowPower = true` (opt-out `-rmbnoigpulowpower`) and NullMoth `NVAccel` `isRemovable = true` so Metal workloads prefer the 8 GB RTX 5060 while `WindowServer` drives the built-in eDP display on 610M.
 
 ### Known Hardware / Platform Limitations
-1. **Small UMA VRAM + 2-CU shader budget**: `WindowServer` on macOS must run on the GPU physically wired to the built-in display (610M in Hybrid mode). With 512 MB–1 GB BIOS UMA and many open HiDPI windows (or live video wallpapers at 240 Hz), 610M's 2 CUs and small VRAM pool can still cause animation stutter. Recommend **1 GB UMA minimum** (2 GB on 32 GB RAM machines), **120 Hz** refresh rate, static wallpaper, or using BIOS **Discrete GPU Direct** mode if full RTX 5060 desktop animation performance is desired.
-2. **Minimum brightness blackout**: Lowering internal panel brightness all the way down turns the backlight off completely on the iGPU path.
-3. **Full ACPI S3 sleep**: Lenovo ThinkBook 16p G6 ADR BIOS only exposes S0ix Modern Standby (no ACPI S3); keep sleep-bypass boot-args (`-rmbnosleep -rmbnodispsleep -rmbnousb4sleep -rmbnohalt -rmbnomode2`) and use Display Sleep only.
+1. **Small UMA VRAM + 2-CU shader budget**: `WindowServer` on macOS must run on the GPU physically wired to the built-in display (610M in Hybrid mode). With 512 MB–1 GB BIOS UMA and many open HiDPI windows (or live video wallpapers at 240 Hz), 610M's 2 CUs and small VRAM pool can still cause animation stutter. Setting `rmbmingfxclk=1600` noticeably improves light-desktop smoothness; **1 GB UMA minimum** (2 GB on 32 GB RAM machines), **120 Hz** refresh rate, static wallpaper, or BIOS **Discrete GPU Direct** mode are still recommended for heavy multi-window workloads.
+2. **Full ACPI S3 sleep**: Lenovo ThinkBook 16p G6 ADR BIOS only exposes S0ix Modern Standby (no ACPI S3); keep sleep-bypass boot-args (`-rmbnosleep -rmbnodispsleep -rmbnousb4sleep -rmbnohalt -rmbnomode2`) and use Display Sleep only.
 
 ## Useful Boot Arguments
+- `-rmbprobefloor`: Enable pure-EFI minimum-brightness dim floor (`0 -> 1`) for CSOT `0e77:1659` panels so dragging brightness to 0 stays dimly visible instead of turning pixels black (debug log: `-rmbprobelog`).
+- `rmbmingfxclk=1600`: Set SMU 13.0.5 soft minimum `GFXCLK` (`400..2200` MHz) at boot to eliminate 600 MHz clock-ramp stutter (`sysctl debug.rmb_gfxclk` / `debug.rmb_min_gfxclk`).
+- `rmbgttoverflow=0|1|2`: Experimental off-by-default (`0`) GTT overflow routing via `IOAccelResource2::allocMemory` (also tunable live via `sysctl debug.rmb_gttoverflow`).
 - `-rmbnodisklog`: Disable `/private/var/log/rmb-msgbuf.log` periodic kernel `fsync` logging (recommended for daily use).
 - `-rmbnoaboutdualgpu`: Disable the About This Mac dual-GPU display patch.
 - `-rmbnoalloclow` / `-rmballoclowonly`: Disable or restrict the `alloclow` VRAM retry fallback.

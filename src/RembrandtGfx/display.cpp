@@ -12,6 +12,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <kern/thread.h>
+#include <libkern/sysctl.h>
+#include <sys/sysctl.h>
 
 namespace {
 
@@ -3259,11 +3261,47 @@ void addPanelEntry(IOService *panel, IOService *display, char *key, size_t keySi
 	LOG("bl: ApplePanels += %s (%zu levels)", key, n);
 }
 
+// CSOT 0e77:1659 only. Probe the conversion curve without touching real
+// brightness, dsyp, PWM, AUX or power actions. Opt-in experiment.
+static IOService *gProbePanel;
+static int gProbeFloor, gProbeLog;
+static int gProbeMatched, gProbeHits, gProbeClamped;
+static int gProbeLastOrig = -1, gProbeLastUsed = -1, gProbeLastRes = -1;
+SYSCTL_INT(_debug, OID_AUTO, rmb_probefloor, CTLFLAG_RW | CTLFLAG_KERN, &gProbeFloor, 0,
+	"RembrandtGfx CSOT 0e77:1659 brightness-probe 0->1 floor (0=off, 1=on)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_probelog, CTLFLAG_RW | CTLFLAG_KERN, &gProbeLog, 0,
+	"RembrandtGfx CSOT 0e77:1659 brightness-probe logging (0=off, 1=on)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_blp_matched, CTLFLAG_RD | CTLFLAG_KERN, &gProbeMatched, 0,
+	"RembrandtGfx CSOT 0e77:1659 matched (0/1)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_blp_hits, CTLFLAG_RD | CTLFLAG_KERN, &gProbeHits, 0,
+	"RembrandtGfx brightness-probe val<=1 hit count");
+SYSCTL_INT(_debug, OID_AUTO, rmb_blp_clamped, CTLFLAG_RD | CTLFLAG_KERN, &gProbeClamped, 0,
+	"RembrandtGfx brightness-probe 0->1 clamp count");
+SYSCTL_INT(_debug, OID_AUTO, rmb_blp_last_orig, CTLFLAG_RD | CTLFLAG_KERN, &gProbeLastOrig, 0,
+	"RembrandtGfx last brightness-probe original value");
+SYSCTL_INT(_debug, OID_AUTO, rmb_blp_last_used, CTLFLAG_RD | CTLFLAG_KERN, &gProbeLastUsed, 0,
+	"RembrandtGfx last brightness-probe used value");
+SYSCTL_INT(_debug, OID_AUTO, rmb_blp_last_res, CTLFLAG_RD | CTLFLAG_KERN, &gProbeLastRes, 0,
+	"RembrandtGfx last brightness-probe return result");
+
 bool wrapPanelSetDisplay(IOService *panel, IOService *display) {
+	if (panel && panel == gProbePanel) {
+		gProbePanel = nullptr;
+		gProbeMatched = 0;
+	}
 	char key[32] {};
 	if (panel && display)
 		addPanelEntry(panel, display, key, sizeof(key));
 	bool r = reinterpret_cast<PanelSetDisplayFn>(orgPanelSetDisplay)(panel, display);
+	if (r && panel && display && (gProbeFloor || gProbeLog)) {
+		auto vid = OSDynamicCast(OSNumber, display->getProperty("DisplayVendorID"));
+		auto pid = OSDynamicCast(OSNumber, display->getProperty("DisplayProductID"));
+		if (vid && pid && vid->unsigned32BitValue() == 0xe77 && pid->unsigned32BitValue() == 0x1659) {
+			gProbePanel = panel;
+			gProbeMatched = 1;
+			LOG("BLP match floor=%u", unsigned(gProbeFloor));
+		}
+	}
 	LOG("bl: AppleIntelPanel::setDisplay %s = %d", key[0] ? key : "(no DisplayProductID)", r);
 	return r;
 }
@@ -3274,6 +3312,22 @@ mach_vm_address_t orgPanelDoIntSet;
 bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *sym, uint32_t val) {
 	if (panel && sym) {
 		const char *name = sym->getCStringNoCopy();
+		if (panel == gProbePanel && name && !strcmp(name, "brightness-probe") && val <= 1) {
+			const uint32_t original = val;
+			if (gProbeFloor && !val && !gPanelOffOk && !gEdpOffDone && mmioAvailable() &&
+			    (mmioRead(Otg0Control) & 1) && (mmioRead(Dp0VidStream) & 1)) {
+				val = 1;
+				gProbeClamped++;
+			}
+			bool ok = reinterpret_cast<PanelDoIntSetFn>(orgPanelDoIntSet)(panel, params, sym, val);
+			gProbeHits++;
+			gProbeLastOrig = static_cast<int>(original);
+			gProbeLastUsed = static_cast<int>(val);
+			gProbeLastRes = ok ? 1 : 0;
+			if (gProbeLog)
+				LOG("BLP probe %u -> %u result=%u", original, val, unsigned(ok));
+			return ok;
+		}
 		if (name && (!strcmp(name, "brightness") || !strcmp(name, "linear-brightness"))) {
 			auto vt = *reinterpret_cast<void ***>(panel);
 			auto getDsyp = reinterpret_cast<uint16_t (*)(IOService *)>(vt[0x8d8 / sizeof(void *)]);
@@ -3291,6 +3345,20 @@ bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *s
 }  // namespace
 
 void displayRouteBacklight(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	gProbeFloor = checkKernelArgument("-rmbprobefloor") ? 1 : 0;
+	gProbeLog = checkKernelArgument("-rmbprobelog") ? 1 : 0;
+	static bool probeSysctlReg;
+	if (!probeSysctlReg) {
+		probeSysctlReg = true;
+		sysctl_register_oid(&sysctl__debug_rmb_probefloor);
+		sysctl_register_oid(&sysctl__debug_rmb_probelog);
+		sysctl_register_oid(&sysctl__debug_rmb_blp_matched);
+		sysctl_register_oid(&sysctl__debug_rmb_blp_hits);
+		sysctl_register_oid(&sysctl__debug_rmb_blp_clamped);
+		sysctl_register_oid(&sysctl__debug_rmb_blp_last_orig);
+		sysctl_register_oid(&sysctl__debug_rmb_blp_last_used);
+		sysctl_register_oid(&sysctl__debug_rmb_blp_last_res);
+	}
 	if (checkKernelArgument("-rmbnopanel"))
 		return;
 	KernelPatcher::RouteRequest reqs[] {

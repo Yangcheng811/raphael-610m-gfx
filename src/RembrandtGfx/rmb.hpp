@@ -131,9 +131,10 @@ void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
 // GC firmware substitution (Navi 23 microcode descriptors -> embedded Rembrandt images).
 void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 
-// VRAM probes (framebuffer memory size, accelerator AMDHWMemory).
+// VRAM probes (framebuffer memory size, accelerator AMDHWMemory, IOAcceleratorFamily2 GTT overflow).
 void probeRouteFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+void probeRouteIOAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 
 // GCVM fault watchdog (logs page-table walks for new faults).
 void vmWatchStart();

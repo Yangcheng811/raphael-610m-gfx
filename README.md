@@ -66,6 +66,12 @@ Output kext will be placed at `build/mac/RembrandtGfx.kext` (or override `OUT=..
 
 See upstream `src/RembrandtGfx/Makefile` (requires `cctools` `ld64`, `MacKernelSDK`, `Lilu`, and `/usr/lib/firmware/amdgpu/yellow_carp_*.bin` or Raphael/Rembrandt firmware blobs via `FWSRC=...`).
 
+## Contributors
+
+- **[@Yangcheng811](https://github.com/Yangcheng811)** — Raphael 610M port, ThinkBook 16p 2025 (G6 ADR / `21U0`) bare-metal testing & maintenance
+- **Google Antigravity (Gemini)** — Driver porting, dual-GPU bring-up, SMU/VRAM engineering & release maintenance
+- **OpenAI Codex** — `CoreDisplay` / `AppleBacklight` reverse-engineering and the CSOT `0e77:1659` pure-EFI minimum-brightness floor patch (`-rmbprobefloor`)
+
 ## Legal & License
 
 - This repository contains only original source code and patches—no Apple binaries/kexts, no AMD firmware blobs, no VBIOS dumps, and no SMBIOS serials.

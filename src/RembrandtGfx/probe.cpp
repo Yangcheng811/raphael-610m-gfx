@@ -8,6 +8,7 @@
 #include <libkern/c++/OSObject.h>
 #include <libkern/sysctl.h>
 #include <pexpert/pexpert.h>
+#include <string.h>
 #include <sys/sysctl.h>
 extern "C" unsigned int ml_phys_read_64(addr64_t paddr64);
 
@@ -18,70 +19,329 @@ namespace {
 mach_vm_address_t orgPopulateMemorySize, orgHWMemInit, orgInitVRAMInfo, orgEnableAllocations,
 	orgSetReservedVRAMOffset, orgUpdateHWInfoClocks, orgShouldAllocScanoutDcc, orgCollectStb, orgSdmaReset, orgResetHardware, orgPageOnOff, orgDoStretch, orgDoClear, orgDoExpand,
 	orgAccelSubmitCommands, orgAllocateLargeBlocks, gAllocateNonContiguousByType, gAllocPhysicalStart, gAllocPhysicalEnd,
-	orgIOAccelAllocMemory;
+	orgIOAccelAllocMemory, gSysMemWithOptions, orgGetDisplayFlip, orgZeroVidMemory;
 volatile uint64_t gAmdAccel;
-int gGttOverflow, gGttMinKb = 64, gGttHooked;
-uint32_t gGttRouted, gGttRoutedMb, gGttSkipped, gGttFails;
+int gGttOverflow, gGttMinKb = 64, gGttWsDisp, gGttPool = 1, gGttMapReuse = 1, gGttKeepBacking = 0,
+	gGttGpuZero = 1, gGttOpts = 0x363, gGttWire = 1, gGttHooked, gGttFlipHooked, gGttZeroHooked;
+uint32_t gGttRouted, gGttRoutedMb, gGttRoutedC0, gGttRoutedDisp;
+uint32_t gGttPoolHits, gGttPoolMisses;
+uint32_t gGttSkipped, gGttSkipDisp, gGttSkipNoFb, gGttSkipSmall, gGttSkipWs, gGttSkipBack, gGttNeedZero;
+uint32_t gGttGpuZeroes, gGttZeroSkip;
+uint32_t gGttFails, gGttFlipRejected;
+uint32_t gScanoutW[4], gScanoutH[4], gScanoutSeen, gScanoutPipe0WH;
 uint64_t gGttRoutedBytes;
 SYSCTL_INT(_debug, OID_AUTO, rmb_gttoverflow, CTLFLAG_RW | CTLFLAG_KERN, &gGttOverflow, 0,
-	"RembrandtGfx small-UMA GTT overflow via IOAccelResource2::fallback (0=off, 1=0x40, 2=0x40+0xc0)");
+	"RembrandtGfx small-UMA pooled GTT overflow (0=off, 1=0x40, 2=0x40+0xc0, 3=+app displayable IOSurface)");
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_min_kb, CTLFLAG_RW | CTLFLAG_KERN, &gGttMinKb, 0,
 	"RembrandtGfx GTT overflow min resource size in KB (default 64)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_ws_disp, CTLFLAG_RW | CTLFLAG_KERN, &gGttWsDisp, 0,
+	"RembrandtGfx mode 3: 0=keep all WindowServer displayable in VRAM, 1=only keep scanout-sized WS surfaces");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_pool, CTLFLAG_RW | CTLFLAG_KERN, &gGttPool, 0,
+	"RembrandtGfx GTT overflow: 1=reuse orphanedReusableSysMemoryPool (accel+0xb60), 0=fresh SysMem");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_mapreuse, CTLFLAG_RW | CTLFLAG_KERN, &gGttMapReuse, 0,
+	"RembrandtGfx GTT overflow: 1=keep orphaned GPU mappings (setFlags 1|2), 0=setFlags 1 only");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_keepback, CTLFLAG_RW | CTLFLAG_KERN, &gGttKeepBacking, 0,
+	"RembrandtGfx GTT overflow: 1=keep resources with existing res+0x80 backing on native VRAM path");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_gpuzero, CTLFLAG_RW | CTLFLAG_KERN, &gGttGpuZero, 0,
+	"RembrandtGfx GTT overflow: 1=GPU-clear reused pooled SysMemory in zeroVidMemory, 0=fresh SysMem on needsZero");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_opts, CTLFLAG_RW | CTLFLAG_KERN, &gGttOpts, 0,
+	"RembrandtGfx GTT overflow IOAccelSysMemory options (default 0x363 matching native allocMemory)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_wire, CTLFLAG_RW | CTLFLAG_KERN, &gGttWire, 0,
+	"RembrandtGfx GTT overflow IOAccelSysMemory::withOptions wireNow flag (default 1)");
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_hooked, CTLFLAG_RD | CTLFLAG_KERN, &gGttHooked, 0,
 	"RembrandtGfx IOAccelResource2::allocMemory hook installed (0/1)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_flip_hooked, CTLFLAG_RD | CTLFLAG_KERN, &gGttFlipHooked, 0,
+	"RembrandtGfx AMDHWDisplay::getDisplayPipeTransactionFlip guard installed (0/1)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_zero_hooked, CTLFLAG_RD | CTLFLAG_KERN, &gGttZeroHooked, 0,
+	"RembrandtGfx AMDAccelResource::zeroVidMemory SysMemory-clear hook installed (0/1)");
 SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_routed, CTLFLAG_RD | CTLFLAG_KERN, &gGttRouted, 0,
-	"RembrandtGfx resources routed to GTT SysMemory");
+	"RembrandtGfx resources routed to pooled GTT SysMemory");
 SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_routed_mb, CTLFLAG_RD | CTLFLAG_KERN, &gGttRoutedMb, 0,
-	"RembrandtGfx cumulative MB routed to GTT SysMemory");
+	"RembrandtGfx cumulative MB routed to pooled GTT SysMemory");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_routed_c0, CTLFLAG_RD | CTLFLAG_KERN, &gGttRoutedC0, 0,
+	"RembrandtGfx 0xc0 IOSurface resources routed to GTT");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_routed_disp, CTLFLAG_RD | CTLFLAG_KERN, &gGttRoutedDisp, 0,
+	"RembrandtGfx displayable App IOSurface resources routed to GTT");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_pool_hits, CTLFLAG_RD | CTLFLAG_KERN, &gGttPoolHits, 0,
+	"RembrandtGfx orphanedReusableSysMemoryPool O(1) reuse hits");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_pool_misses, CTLFLAG_RD | CTLFLAG_KERN, &gGttPoolMisses, 0,
+	"RembrandtGfx orphanedReusableSysMemoryPool misses (new SysMem allocations)");
 SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skipped, CTLFLAG_RD | CTLFLAG_KERN, &gGttSkipped, 0,
 	"RembrandtGfx resources kept in VRAM carve-out");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skip_disp, CTLFLAG_RD | CTLFLAG_KERN, &gGttSkipDisp, 0,
+	"RembrandtGfx skipped: displayable surface (res+0x1b8 & 0x20)");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skip_nofb, CTLFLAG_RD | CTLFLAG_KERN, &gGttSkipNoFb, 0,
+	"RembrandtGfx skipped: non-fallback resource (!(res+0xe & 1))");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skip_small, CTLFLAG_RD | CTLFLAG_KERN, &gGttSkipSmall, 0,
+	"RembrandtGfx skipped: below rmb_gtt_min_kb");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skip_ws, CTLFLAG_RD | CTLFLAG_KERN, &gGttSkipWs, 0,
+	"RembrandtGfx skipped: protected WindowServer scanout surface");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skip_back, CTLFLAG_RD | CTLFLAG_KERN, &gGttSkipBack, 0,
+	"RembrandtGfx skipped: resource with existing res+0x80 backing memory");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_need_zero, CTLFLAG_RD | CTLFLAG_KERN, &gGttNeedZero, 0,
+	"RembrandtGfx routed resources that had needsZero (res+0xf & 0x8) set");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_gpu_zeroes, CTLFLAG_RD | CTLFLAG_KERN, &gGttGpuZeroes, 0,
+	"RembrandtGfx reused pooled GTT SysMemory resources GPU-cleared via zeroVidMemory");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_zero_skip, CTLFLAG_RD | CTLFLAG_KERN, &gGttZeroSkip, 0,
+	"RembrandtGfx reused pooled GTT SysMemory zeroVidMemory calls skipped (unmapped/unwired)");
 SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_fails, CTLFLAG_RD | CTLFLAG_KERN, &gGttFails, 0,
-	"RembrandtGfx fallback() failures");
+	"RembrandtGfx pooled GTT allocation failures (fell back to VRAM)");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_flip_rej, CTLFLAG_RD | CTLFLAG_KERN, &gGttFlipRejected, 0,
+	"RembrandtGfx DisplayPipe flips rejected for GTT surfaces (composited cleanly into VRAM FB)");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_scanout_wh, CTLFLAG_RD | CTLFLAG_KERN, &gScanoutPipe0WH, 0,
+	"RembrandtGfx pipe 0 recorded scanout (width<<16 | height)");
 
 using FnIOAccelAllocMemory = bool (*)(uint64_t, uint64_t);
+using FnSysMemWithOptions = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, bool);
+using FnGetDisplayFlip = bool (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t);
+using FnZeroVidMemory = void (*)(uint64_t, uint64_t, uint64_t);
+
+// AMDRadeonX6000_AMDAccelResource::zeroVidMemory skips GPU zero-fill whenever map+0x10 bit 0x10
+// (isVidMem) is clear, assuming SysMemory always comes fresh from XNU VM. When a pooled GTT
+// SysMemory object is reused from accel+0xb60 (res+0xe & 0x4), leaving it unzeroed leaks stale
+// contents from the previous owner (e.g. duplicated app icons in macOS 26 Spotlight/Apps).
+// Temporarily expose bit 0x10 on the prepared map so AMD's hardware DMA/UBM fill clears it on GPU
+// and merges the completion event into res+0x38 & map+0x38, while preserving mem+0x140 (which
+// zeroVidMemory writes assuming IOAccelVidMemory, but sits inside IOAccelSysMemory's mem+0x108 event).
+void wrapZeroVidMemory(uint64_t res, uint64_t event, uint64_t traceId) {
+	if (__atomic_load_n(&gGttGpuZero, __ATOMIC_RELAXED) != 0 && res) {
+		uint64_t amdAccel = __atomic_load_n(&gAmdAccel, __ATOMIC_ACQUIRE);
+		if (amdAccel && *reinterpret_cast<uint64_t *>(res + 0x18) == amdAccel &&
+		    (*reinterpret_cast<uint8_t *>(res + 0xe) & 0x4u) != 0) {
+			uint64_t mem = *reinterpret_cast<uint64_t *>(res + 0x88);
+			uint64_t map = *reinterpret_cast<uint64_t *>(res + 0x40);
+			if (mem && !(*reinterpret_cast<uint8_t *>(mem + 0xc) & 0x4u)) {
+				if (map && (*reinterpret_cast<uint8_t *>(mem + 0xc) & 0x2u) &&
+				    !(*reinterpret_cast<uint8_t *>(map + 0x10) & 0x10u)) {
+					uint64_t saved140 = *reinterpret_cast<uint64_t *>(mem + 0x140);
+					*reinterpret_cast<uint8_t *>(map + 0x10) |= 0x10u;
+					reinterpret_cast<FnZeroVidMemory>(orgZeroVidMemory)(res, event, traceId);
+					*reinterpret_cast<uint8_t *>(map + 0x10) &= static_cast<uint8_t>(~0x10u);
+					*reinterpret_cast<uint64_t *>(mem + 0x140) = saved140;
+					__atomic_add_fetch(&gGttGpuZeroes, 1, __ATOMIC_RELAXED);
+					return;
+				}
+				__atomic_add_fetch(&gGttZeroSkip, 1, __ATOMIC_RELAXED);
+			}
+		}
+	}
+	reinterpret_cast<FnZeroVidMemory>(orgZeroVidMemory)(res, event, traceId);
+}
+
+// Hardware scanout safety guard on AMDRadeonX6000_AMDHWDisplay::getDisplayPipeTransactionFlip:
+// 1. Record live scanout dimensions (w, h) per display pipe so GTT overflow mode 3 always protects
+//    active scanout framebuffers across internal eDP and external monitors.
+// 2. Reject any direct-to-display flip whose backing memory is IOAccelSysMemory (not IOAccelVidMemory,
+//    mem+0xc & 4 == 0). WindowServer's validateTransaction() then sees kIOReturnUnsupported and
+//    seamlessly composites that surface into its VRAM scanout swapchain.
+bool wrapGetDisplayFlip(uint64_t self, uint32_t pipe, uint64_t res, uint64_t res2, uint32_t swapInt,
+	uint64_t flipOut, uint64_t commit, uint64_t rot1, uint64_t rot2) {
+	if (res) {
+		uint16_t w = *reinterpret_cast<uint16_t *>(res + 0xb0);
+		uint16_t h = *reinterpret_cast<uint16_t *>(res + 0xb2);
+		if (pipe < 4 && w >= 640 && h >= 480) {
+			__atomic_store_n(&gScanoutW[pipe], w, __ATOMIC_RELAXED);
+			__atomic_store_n(&gScanoutH[pipe], h, __ATOMIC_RELAXED);
+			__atomic_store_n(&gScanoutSeen, 1u, __ATOMIC_RELEASE);
+			if (pipe == 0)
+				__atomic_store_n(&gScanoutPipe0WH, (static_cast<uint32_t>(w) << 16) | h, __ATOMIC_RELAXED);
+		}
+		uint64_t mem = *reinterpret_cast<uint64_t *>(res + 0x88);
+		if (!mem || !(*reinterpret_cast<uint8_t *>(mem + 0xc) & 0x4)) {
+			__atomic_add_fetch(&gGttFlipRejected, 1, __ATOMIC_RELAXED);
+			return false;
+		}
+	}
+	if (res2) {
+		uint64_t mem2 = *reinterpret_cast<uint64_t *>(res2 + 0x88);
+		if (!mem2 || !(*reinterpret_cast<uint8_t *>(mem2 + 0xc) & 0x4)) {
+			__atomic_add_fetch(&gGttFlipRejected, 1, __ATOMIC_RELAXED);
+			return false;
+		}
+	}
+	return reinterpret_cast<FnGetDisplayFlip>(orgGetDisplayFlip)(
+		self, pipe, res, res2, swapInt, flipOut, commit, rot1, rot2);
+}
+
+bool isRecordedScanoutSize(uint16_t w, uint16_t h) {
+	if (w >= 2560 && h >= 1440)
+		return true;
+	for (int i = 0; i < 4; i++) {
+		uint32_t sw = __atomic_load_n(&gScanoutW[i], __ATOMIC_RELAXED);
+		uint32_t sh = __atomic_load_n(&gScanoutH[i], __ATOMIC_RELAXED);
+		if (sw && sh && sw == w && sh == h)
+			return true;
+	}
+	return false;
+}
+
+// Allocate pooled IOAccelSysMemory directly from IOGraphicsAccelerator2::orphanedReusableSysMemoryPool
+// (accel+0xb60) on hit, or create reusable SysMemory via IOAccelSysMemory::withOptions matching
+// Apple's native IOAccelResource2::allocMemory (0x14b889f2..0x14b88b76): opts=0x363 (or 0x33 when
+// res+0xc bit 30 is set), wireNow=true, and event-machine merge on new allocations (0x14b88aaf..b04).
+bool allocPooledGttSysMem(uint64_t accel, uint64_t res, uint64_t shared, uint64_t sz) {
+	uint64_t alignedSize = (sz + 0xfffULL) & ~0xfffULL;
+	if (!alignedSize || !gSysMemWithOptions)
+		return false;
+	// Match Apple's IOAccelResource2::allocMemory locking rule: only touch the accelerator's
+	// orphanedReusableSysMemoryPool (accel+0xb60) when shared != 0 (new_resource holds accel->0x88
+	// mutex) and bit 30 of res+0xc is clear. For shared == 0 (long-lived IOSurface DeviceCache),
+	// allocate non-pooled SysMemory directly to avoid any lock race with DisplayPipeTransaction.
+	uint32_t resFlags0c = *reinterpret_cast<uint32_t *>(res + 0xc);
+	bool bit30 = (resFlags0c & 0x40000000u) != 0;
+	bool needZero = (*reinterpret_cast<uint8_t *>(res + 0xf) & 0x8u) != 0;
+	if (needZero)
+		__atomic_add_fetch(&gGttNeedZero, 1, __ATOMIC_RELAXED);
+	uint32_t baseOpts = static_cast<uint32_t>(__atomic_load_n(&gGttOpts, __ATOMIC_RELAXED));
+	uint32_t createOpts = bit30 ? 0x33u : baseOpts;
+	bool wireNow = __atomic_load_n(&gGttWire, __ATOMIC_RELAXED) != 0;
+	uint32_t reqAlign = *reinterpret_cast<uint32_t *>(res + 0x218);
+	// Only pool resources with alignment <= 64 KB (all pooled objects get >= 64 KB GPU VA alignment
+	// so tiled textures never reuse a 4 KB-aligned orphaned GPU mapping). For needsZero resources,
+	// reuse the pool only when wrapZeroVidMemory is active to GPU-clear the recycled SysMemory.
+	bool canClearPooled = (__atomic_load_n(&gGttGpuZero, __ATOMIC_RELAXED) != 0) && (gGttZeroHooked != 0);
+	bool usePool = (__atomic_load_n(&gGttPool, __ATOMIC_RELAXED) != 0) &&
+	               (shared != 0) && !bit30 && (!needZero || canClearPooled) && (reqAlign <= 0x10000u);
+	uint64_t mem = 0;
+	if (usePool) {
+		struct SysPoolMatch {
+			uint32_t opts;
+			uint32_t pad;
+			uint64_t task;
+		};
+		SysPoolMatch match {baseOpts, 0xaaaaaaaau, 0ULL};
+		uint64_t pool = accel + 0xb60;
+		auto poolVt = *reinterpret_cast<void ***>(pool);
+		auto getMem = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, void *)>(
+			poolVt[0x10 / sizeof(void *)]);
+		mem = getMem(pool, shared, res, alignedSize, &match);
+	}
+	if (mem) {
+		__atomic_add_fetch(&gGttPoolHits, 1, __ATOMIC_RELAXED);
+		*reinterpret_cast<uint8_t *>(res + 0xe) |= 0x4;
+	} else {
+		__atomic_add_fetch(&gGttPoolMisses, 1, __ATOMIC_RELAXED);
+		mem = reinterpret_cast<FnSysMemWithOptions>(gSysMemWithOptions)(
+			accel, 0, shared, res, createOpts, alignedSize, wireNow);
+		if (!mem)
+			return false;
+		// IOAccelMemory::setFlags(1 | 2): mark reusable (0x08) + keep orphaned GPU mapping
+		// (0x10) so IOAccelMemoryMap::release() orphans the mapping instead of destroying it,
+		// letting IOAccelMemory::release() -> orphanIt() place mem into accel+0xb60 for O(1) reuse.
+		if (usePool) {
+			uint8_t flags = __atomic_load_n(&gGttMapReuse, __ATOMIC_RELAXED) ? 0x18u : 0x08u;
+			*reinterpret_cast<uint8_t *>(mem + 0xd) |= flags;
+		}
+		// Match native IOAccelResource2::allocMemory (0x14b88aaf..0x14b88b04): propagate high flag
+		// bit and merge mem+0x108 into the resource's read/write event slots via accel->0x380.
+		if (*reinterpret_cast<uint8_t *>(mem + 0xd) & 0x80u)
+			*reinterpret_cast<uint8_t *>(res + 0xe) |= 0x4;
+		uint64_t em = *reinterpret_cast<uint64_t *>(accel + 0x380);
+		uint64_t resEvents = *reinterpret_cast<uint64_t *>(res + 0x38);
+		if (em && resEvents) {
+			auto emVt = *reinterpret_cast<void ***>(em);
+			auto mergeEv = reinterpret_cast<void (*)(uint64_t, uint64_t, uint64_t)>(
+				emVt[0x1b8 / sizeof(void *)]);
+			uint64_t idxA = *reinterpret_cast<uint8_t *>(res + 0x16);
+			uint64_t idxB = *reinterpret_cast<uint8_t *>(res + 0x15);
+			mergeEv(em, mem + 0x108, resEvents + (idxA << 6));
+			mergeEv(em, mem + 0x108, resEvents + (idxB << 6));
+		}
+	}
+	*reinterpret_cast<uint64_t *>(res + 0x88) = mem;
+	if (*reinterpret_cast<uint64_t *>(res + 0x40) == 0) {
+		uint32_t align = (usePool && reqAlign < 0x10000u) ? 0x10000u : reqAlign;
+		*reinterpret_cast<uint32_t *>(mem + 0x1a0) = align;
+	}
+	uint64_t aper = *reinterpret_cast<uint64_t *>(res + 0x240);
+	if (aper) {
+		auto avt = *reinterpret_cast<void ***>(aper);
+		reinterpret_cast<void (*)(uint64_t, uint64_t)>(avt[0x1c0 / sizeof(void *)])(aper, mem);
+	}
+	return true;
+}
 
 // On small BIOS UMA (512 MB / 1 GB), 610M shares DDR5 with the CPU and already has a 6 GB GART
-// pool while VRAM carve-out thrashing causes >1M allocateLargeBlocks failures and multi-second
-// synchronous eviction stalls. Route eligible non-scanout AMD resources (where Apple's own
-// canFallback bit res+0xe & 1 is set and displayable bit res+0x1b8 & 0x20 is clear) to GTT
-// IOAccelSysMemory immediately via AMDAccelResource::fallback() (vtable+0x1a0), leaving RTX 5060
-// (other accelerators) and all scanout/displayable surfaces completely untouched.
+// pool while VRAM carve-out thrashing causes hundreds of thousands of allocateLargeBlocks failures.
+// GTT Overflow v2 routes eligible AMD 610M resources straight into pooled IOAccelSysMemory
+// (orphanedReusableSysMemoryPool at accel+0xb60), leaving RTX 5060 and active DisplayPipe scanout
+// framebuffers completely untouched.
 bool wrapIOAccelAllocMemory(uint64_t res, uint64_t shared) {
-	bool ok = reinterpret_cast<FnIOAccelAllocMemory>(orgIOAccelAllocMemory)(res, shared);
 	int mode = __atomic_load_n(&gGttOverflow, __ATOMIC_RELAXED);
-	if (!ok || mode <= 0 || !res)
-		return ok;
-	uint64_t amdAccel = __atomic_load_n(&gAmdAccel, __ATOMIC_ACQUIRE);
-	if (!amdAccel || *reinterpret_cast<uint64_t *>(res + 0x18) != amdAccel)
-		return ok;
-	uint8_t rtype = *reinterpret_cast<uint8_t *>(res + 0x14);
-	if (rtype != 0x40 && !(mode >= 2 && rtype == 0xc0))
-		return ok;
-	uint8_t flags0e = *reinterpret_cast<uint8_t *>(res + 0xe);
-	uint8_t flags1b8 = *reinterpret_cast<uint8_t *>(res + 0x1b8);
-	uint64_t mem = *reinterpret_cast<uint64_t *>(res + 0x88);
-	uint64_t map = *reinterpret_cast<uint64_t *>(res + 0x40);
-	uint64_t sz = *reinterpret_cast<uint64_t *>(res + 0xc8);
-	int minKb = __atomic_load_n(&gGttMinKb, __ATOMIC_RELAXED);
-	uint64_t minBytes = minKb > 0 ? (static_cast<uint64_t>(minKb) << 10) : 0;
-	if (!mem || !(*reinterpret_cast<uint8_t *>(mem + 0xc) & 0x4) ||
-	    !(flags0e & 0x1) || (flags1b8 & 0x20) || map != 0 || sz < minBytes) {
-		__atomic_add_fetch(&gGttSkipped, 1, __ATOMIC_RELAXED);
-		return ok;
+	if (mode > 0 && res && gSysMemWithOptions) {
+		uint64_t amdAccel = __atomic_load_n(&gAmdAccel, __ATOMIC_ACQUIRE);
+		if (amdAccel && *reinterpret_cast<uint64_t *>(res + 0x18) == amdAccel) {
+			uint8_t rtype = *reinterpret_cast<uint8_t *>(res + 0x14);
+			bool typeOk = (rtype == 0x40) || (mode >= 2 && rtype == 0xc0);
+			if (typeOk && *reinterpret_cast<uint64_t *>(res + 0x88) == 0 &&
+			    *reinterpret_cast<uint64_t *>(res + 0x40) == 0) {
+				uint64_t sz = *reinterpret_cast<uint64_t *>(res + 0xc8);
+				int minKb = __atomic_load_n(&gGttMinKb, __ATOMIC_RELAXED);
+				uint64_t minBytes = minKb > 0 ? (static_cast<uint64_t>(minKb) << 10) : 0;
+				uint8_t flags0e = *reinterpret_cast<uint8_t *>(res + 0xe);
+				uint8_t flags1b8 = *reinterpret_cast<uint8_t *>(res + 0x1b8);
+				bool isDisp = (flags1b8 & 0x20) != 0;
+				bool canFb = (flags0e & 0x1) != 0;
+				bool routeIt = false;
+				if (sz < minBytes) {
+					__atomic_add_fetch(&gGttSkipSmall, 1, __ATOMIC_RELAXED);
+					__atomic_add_fetch(&gGttSkipped, 1, __ATOMIC_RELAXED);
+				} else if (!isDisp) {
+					if (canFb) {
+						routeIt = true;
+					} else {
+						__atomic_add_fetch(&gGttSkipNoFb, 1, __ATOMIC_RELAXED);
+						__atomic_add_fetch(&gGttSkipped, 1, __ATOMIC_RELAXED);
+					}
+				} else if (mode >= 3 && gGttFlipHooked) {
+					char pname[20] {};
+					proc_selfname(pname, sizeof(pname));
+					bool isWs = !strncmp(pname, "WindowServer", 12);
+					if (!isWs) {
+						routeIt = true;
+					} else if (__atomic_load_n(&gGttWsDisp, __ATOMIC_RELAXED) != 0 &&
+					           __atomic_load_n(&gScanoutSeen, __ATOMIC_ACQUIRE) != 0 &&
+					           !isRecordedScanoutSize(*reinterpret_cast<uint16_t *>(res + 0xb0),
+					                                  *reinterpret_cast<uint16_t *>(res + 0xb2))) {
+						routeIt = true;
+					} else {
+						__atomic_add_fetch(&gGttSkipWs, 1, __ATOMIC_RELAXED);
+						__atomic_add_fetch(&gGttSkipped, 1, __ATOMIC_RELAXED);
+					}
+				} else {
+					__atomic_add_fetch(&gGttSkipDisp, 1, __ATOMIC_RELAXED);
+					__atomic_add_fetch(&gGttSkipped, 1, __ATOMIC_RELAXED);
+				}
+				if (routeIt) {
+					// Keep resources that already have CPU backing memory (res+0x80 != 0, e.g. Managed
+					// textures uploaded via pageon/pageOnOffBuffer) on Apple's native VRAM path.
+					if (__atomic_load_n(&gGttKeepBacking, __ATOMIC_RELAXED) != 0 &&
+					    *reinterpret_cast<uint64_t *>(res + 0x80) != 0) {
+						__atomic_add_fetch(&gGttSkipBack, 1, __ATOMIC_RELAXED);
+						__atomic_add_fetch(&gGttSkipped, 1, __ATOMIC_RELAXED);
+						return reinterpret_cast<FnIOAccelAllocMemory>(orgIOAccelAllocMemory)(res, shared);
+					}
+					if (allocPooledGttSysMem(amdAccel, res, shared, sz)) {
+						auto n = __atomic_add_fetch(&gGttRouted, 1, __ATOMIC_RELAXED);
+						if (rtype == 0xc0)
+							__atomic_add_fetch(&gGttRoutedC0, 1, __ATOMIC_RELAXED);
+						if (isDisp)
+							__atomic_add_fetch(&gGttRoutedDisp, 1, __ATOMIC_RELAXED);
+						uint64_t totalB = __atomic_add_fetch(&gGttRoutedBytes, sz, __ATOMIC_RELAXED);
+						__atomic_store_n(&gGttRoutedMb, static_cast<uint32_t>(totalB >> 20), __ATOMIC_RELAXED);
+						if (n <= 8 || !(n & (n - 1)))
+							LOG("gttoverflow v2: #%u type=%#x disp=%d sz=%llu KB (hits=%u miss=%u total=%llu MB)",
+							    n, rtype, isDisp ? 1 : 0, sz >> 10,
+							    __atomic_load_n(&gGttPoolHits, __ATOMIC_RELAXED),
+							    __atomic_load_n(&gGttPoolMisses, __ATOMIC_RELAXED), totalB >> 20);
+						return true;
+					}
+					__atomic_add_fetch(&gGttFails, 1, __ATOMIC_RELAXED);
+				}
+			}
+		}
 	}
-	auto vt = *reinterpret_cast<void ***>(res);
-	auto fallbackFn = reinterpret_cast<bool (*)(uint64_t)>(vt[0x1a0 / sizeof(void *)]);
-	if (fallbackFn(res)) {
-		auto n = __atomic_add_fetch(&gGttRouted, 1, __ATOMIC_RELAXED);
-		uint64_t totalB = __atomic_add_fetch(&gGttRoutedBytes, sz, __ATOMIC_RELAXED);
-		__atomic_store_n(&gGttRoutedMb, static_cast<uint32_t>(totalB >> 20), __ATOMIC_RELAXED);
-		if (n <= 8 || !(n & (n - 1)))
-			LOG("gttoverflow: #%u type=%#x sz=%llu KB -> GTT SysMem (total=%llu MB)",
-			    n, rtype, sz >> 10, totalB >> 20);
-	} else {
-		__atomic_add_fetch(&gGttFails, 1, __ATOMIC_RELAXED);
-	}
-	return ok;
+	return reinterpret_cast<FnIOAccelAllocMemory>(orgIOAccelAllocMemory)(res, shared);
 }
 bool gAllocLowOnly;
 uint32_t gAllocLowEvents, gAllocLowSuccesses, gAllocLargeCalls, gAllocLargeFails;
@@ -600,6 +860,15 @@ void probeRouteFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_address
 		{"__ZN31AMDRadeonX6000_AmdAsicInfoNavi218populateMemorySizeEv", wrapPopulateMemorySize, orgPopulateMemorySize},
 	};
 	route(patcher, index, address, size, reqs, arrsize(reqs));
+	{
+		KernelPatcher::RouteRequest flipReq {
+			"__ZN27AMDRadeonX6000_AMDHWDisplay29getDisplayPipeTransactionFlipEjP16IOAccelResource2S1_17_eAMDSwapIntervalP14_AMD_PIPE_FLIPb42AMDAccelDisplayPipeTransactionPipeRotationS4_",
+			wrapGetDisplayFlip, orgGetDisplayFlip};
+		bool fok = patcher.routeMultiple(index, &flipReq, 1, address, size);
+		patcher.clearError();
+		if (fok) gGttFlipHooked = 1;
+		LOG("gttoverflow: AMDHWDisplay::getDisplayPipeTransactionFlip guard %s (fb)", fok ? "installed" : "skipped");
+	}
 }
 
 // -rmbnosubmit: bare-metal diagnostic. Drop every user (Metal/WindowServer) command buffer so the
@@ -1198,12 +1467,16 @@ uint64_t wrapAccelSubmitScan(uint64_t self, uint64_t desc) {
 	return reinterpret_cast<uint64_t (*)(uint64_t, uint64_t)>(orgAccelSubmitCommands)(self, desc);
 }
 
-// Mark AMD 610M as low-power (IOAccelConfig+0x8 bit 10 = 0x400 -> -[MTLIOAccelDevice isLowPower])
-// so Metal apps calling MTLCreateSystemDefaultDevice() prefer the discrete RTX 5060 while
-// WindowServer keeps driving the built-in display on the iGPU. `-rmbnoigpulowpower` disables.
+// Patch AMDRadeonX6000_AMDGraphicsAccelerator::populateAccelConfig IOAccelConfig+0x8 bit 10
+// (0x00000400 = isLowPower=1) so Metal apps prefer RTX 5060 (`-rmbnoigpulowpower` disables).
+// NOTE: Keep bit 26/27 (0x04000000/0x08000000) OFF as Apple intended — enabling bit 26/27 globally
+// makes IOAccelResource2::newResourceWithOptions() pool CPU-mapped 0x80 staging buffers on AMD,
+// which causes stale/duplicated icons in macOS 26 Spotlight/Apps. Our allocPooledGttSysMem() uses
+// accel+0xb60 directly (initialized unconditionally by IOGraphicsAccelerator2::start()) only for
+// 0x88 GPU overflow memory without touching bit 26/27.
 void patchIgpuLowPower(mach_vm_address_t address, size_t size) {
 	if (checkKernelArgument("-rmbnoigpulowpower")) {
-		LOG("igpulowpower: disabled (-rmbnoigpulowpower)");
+		LOG("accelcfg: isLowPower disabled (-rmbnoigpulowpower)");
 		return;
 	}
 	// AMDRadeonX6000_AMDGraphicsAccelerator::populateAccelConfig:
@@ -1218,17 +1491,16 @@ void patchIgpuLowPower(mach_vm_address_t address, size_t size) {
 		}
 	}
 	if (hits != 1) {
-		LOG("igpulowpower: populateAccelConfig pattern found %zu times (want 1) - not patched", hits);
+		LOG("accelcfg: populateAccelConfig pattern found %zu times (want 1) - not patched", hits);
 		return;
 	}
 	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) {
-		LOG("igpulowpower: kernel writing failed");
+		LOG("accelcfg: kernel writing failed");
 		return;
 	}
-	p[at + 6] = 0x46;  // 0x30804200 -> 0x30804600 (set bit 10 = 0x400)
+	p[at + 6] = 0x46;  // set bit 10 = 0x00000400 (isLowPower=1), keep high byte 0x30 intact
 	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
-	LOG("igpulowpower: AMDRadeonX6000 populateAccelConfig @%llx+%zx flags 0x30804200 -> 0x30804600 (isLowPower=1)",
-	    address, at);
+	LOG("accelcfg: populateAccelConfig @%llx+%zx flags 0x30804200 -> 0x30804600 (isLowPower=1)", address, at);
 }
 
 void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
@@ -1269,6 +1541,24 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
 		{"__ZN35AMDRadeonX6000_AMDAtomicBlitManager8doExpandEP15_UBM_EXPANDINFOPK11ABM_OPTIONS", wrapUbmOp<&orgDoExpand, 'E'>, orgDoExpand},
 	};
 	route(patcher, index, address, size, reqs, arrsize(reqs));
+	{
+		KernelPatcher::RouteRequest flipReq {
+			"__ZN27AMDRadeonX6000_AMDHWDisplay29getDisplayPipeTransactionFlipEjP16IOAccelResource2S1_17_eAMDSwapIntervalP14_AMD_PIPE_FLIPb42AMDAccelDisplayPipeTransactionPipeRotationS4_",
+			wrapGetDisplayFlip, orgGetDisplayFlip};
+		bool fok = patcher.routeMultiple(index, &flipReq, 1, address, size);
+		patcher.clearError();
+		if (fok) gGttFlipHooked = 1;
+		LOG("gttoverflow: AMDHWDisplay::getDisplayPipeTransactionFlip guard %s (accel)", fok ? "installed" : "skipped");
+	}
+	{
+		KernelPatcher::RouteRequest zeroReq {
+			"__ZN31AMDRadeonX6000_AMDAccelResource13zeroVidMemoryEP12IOAccelEventy",
+			wrapZeroVidMemory, orgZeroVidMemory};
+		bool zok = patcher.routeMultiple(index, &zeroReq, 1, address, size);
+		patcher.clearError();
+		if (zok) gGttZeroHooked = 1;
+		LOG("gttoverflow: AMDAccelResource::zeroVidMemory SysMemory-clear hook %s", zok ? "installed" : "FAILED");
+	}
 	if (!checkKernelArgument("-rmbnoalloclow")) {
 		static bool allocSysctlReg;
 		if (!allocSysctlReg) {
@@ -1337,29 +1627,73 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
 void probeRouteIOAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	int argMode = 0;
 	if (PE_parse_boot_argn("rmbgttoverflow", &argMode, sizeof(argMode)))
-		gGttOverflow = (argMode >= 0 && argMode <= 2) ? argMode : 0;
+		gGttOverflow = (argMode >= 0 && argMode <= 3) ? argMode : 0;
 	else if (checkKernelArgument("-rmbgttoverflow"))
 		gGttOverflow = 1;
 	int argMinKb = 64;
 	if (PE_parse_boot_argn("rmbgttminkb", &argMinKb, sizeof(argMinKb)) && argMinKb >= 0)
 		gGttMinKb = argMinKb;
+	int argWsDisp = 0;
+	if (PE_parse_boot_argn("rmbgttwsdisp", &argWsDisp, sizeof(argWsDisp)))
+		gGttWsDisp = argWsDisp ? 1 : 0;
+	int argFlag = 0;
+	if (PE_parse_boot_argn("rmbgttpool", &argFlag, sizeof(argFlag)))
+		gGttPool = argFlag ? 1 : 0;
+	if (PE_parse_boot_argn("rmbgttmapreuse", &argFlag, sizeof(argFlag)))
+		gGttMapReuse = argFlag ? 1 : 0;
+	if (PE_parse_boot_argn("rmbgttkeepback", &argFlag, sizeof(argFlag)))
+		gGttKeepBacking = argFlag ? 1 : 0;
+	if (PE_parse_boot_argn("rmbgttgpuzero", &argFlag, sizeof(argFlag)))
+		gGttGpuZero = argFlag ? 1 : 0;
+	if (PE_parse_boot_argn("rmbgttopts", &argFlag, sizeof(argFlag)) && argFlag > 0)
+		gGttOpts = argFlag;
+	if (PE_parse_boot_argn("rmbgttwire", &argFlag, sizeof(argFlag)))
+		gGttWire = argFlag ? 1 : 0;
 	static bool gttSysctlReg;
 	if (!gttSysctlReg) {
 		gttSysctlReg = true;
 		sysctl_register_oid(&sysctl__debug_rmb_gttoverflow);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_min_kb);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_ws_disp);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_pool);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_mapreuse);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_keepback);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_gpuzero);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_opts);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_wire);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_hooked);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_flip_hooked);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_zero_hooked);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_routed);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_routed_mb);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_routed_c0);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_routed_disp);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_pool_hits);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_pool_misses);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_skipped);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_disp);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_nofb);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_small);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_ws);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_back);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_need_zero);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_gpu_zeroes);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_zero_skip);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_fails);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_flip_rej);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_scanout_wh);
 	}
+	gSysMemWithOptions = patcher.solveSymbol(index,
+		"__ZN16IOAccelSysMemory11withOptionsEP22IOGraphicsAccelerator2P4taskP14IOAccelShared2P16IOAccelResource2jyb",
+		address, size);
+	patcher.clearError();
 	KernelPatcher::RouteRequest req {
 		"__ZN16IOAccelResource211allocMemoryEP14IOAccelShared2",
 		wrapIOAccelAllocMemory, orgIOAccelAllocMemory};
 	bool ok = patcher.routeMultiple(index, &req, 1, address, size);
 	patcher.clearError();
-	gGttHooked = ok ? 1 : 0;
-	LOG("gttoverflow: IOAccelResource2::allocMemory %s (mode=%d, minKb=%d)",
-	    ok ? "hooked" : "FAILED", gGttOverflow, gGttMinKb);
+	gGttHooked = (ok && gSysMemWithOptions) ? 1 : 0;
+	LOG("gttoverflow v2.4: IOAccelResource2::allocMemory %s (sysMemWithOpts=%d, mode=%d, minKb=%d, wsDisp=%d, pool=%d, mapReuse=%d, keepBack=%d, gpuZero=%d, opts=%#x, wire=%d)",
+	    ok ? "hooked" : "FAILED", gSysMemWithOptions != 0, gGttOverflow, gGttMinKb, gGttWsDisp,
+	    gGttPool, gGttMapReuse, gGttKeepBacking, gGttGpuZero, gGttOpts, gGttWire);
 }

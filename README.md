@@ -16,7 +16,14 @@ Tested on:
 - **OS**: macOS 26.7.5 (`25G450`, OpenCore `MacBookPro16,1`)
 - **Full EFI & User Guide**: [Yangcheng811/ThinkBook-16p-2025-G6-ADR-Hackintosh (`igpu-610m-rembrandtgfx`)](https://github.com/Yangcheng811/ThinkBook-16p-2025-G6-ADR-Hackintosh/tree/igpu-610m-rembrandtgfx)
 
-## Release `v1.1.0` Highlights (New!)
+## Release `v1.2.0` Highlights (New!)
+- **Pooled GTT Overflow v2 (`rmbgttoverflow=3`) — Breaks Through the 512 MB BIOS UMA Wall**:
+  - Hooks `IOAccelResource2::allocMemory` strictly for the 610M accelerator (`res+0x18 == gAmdAccel`, zero impact on RTX 5060) to route eligible `0x40` textures and non-scanout `0xc0` App `IOSurface`s into Apple's native O(1) `orphanedReusableSysMemoryPool` (`accel+0xb60`), strictly aligned with native `opts=0x363`/`0x33`, `wire=true`, and `accel->0x380` event merging;
+  - Protects active `AMDAccelDisplayPipe` scanout framebuffers via `AMDHWDisplay::getDisplayPipeTransactionFlip`;
+  - Adds `wrapZeroVidMemory` hooking `AMDRadeonX6000_AMDAccelResource::zeroVidMemory` to issue AMD hardware DMA/UBM `doFill` zeroing on pooled `IOAccelSysMemory` (native `zeroVidMemory` skips non-VRAM allocations, which previously left stale icon textures in Apps/Spotlight) while preserving `mem+0x140` event fields (live kill-switch `debug.rmb_gtt_gpuzero=0`).
+  - **Bare-metal verified on 512 MB BIOS UMA (macOS 26.7.5 `25G450`)**: `vramFreeBytes` jumps from **`2.16 MB` to `305.2 MB`** (60% free), `debug.rmb_alloclarge_fails = 0` (down from 100k–1M+), `vramEvictionWaitTime = 0`, `Swap = 0`, 86% pool hit rate (95% SysMem reuse), zero icon corruption, zero `gpuRestart`, and zero `WindowServer` WATCHDOG timeouts.
+
+## Release `v1.1.0` Highlights
 - **Pure-EFI minimum brightness blackout fix for CSOT `MNG007DA6-2` (`0e77:1659`)** (`display.cpp`, opt-in `-rmbprobefloor`): Root-caused 0-step blackout (backlight lit, pixels dimmed to black) to `CoreDisplay` writing `brightness-probe = 0` → `linear-brightness-probe = 6590` → normalized `0` → `SetLinearBrightness(0)`. Clamps `brightness-probe` `0 -> 1` (`7405` → `0.013826` visible dim floor) strictly for panel `0e77:1659` only while `Otg0Control` & `Dp0VidStream` are active and no power-off is pending — zero interference with display sleep/DPMS/shutdown and zero user-space daemons needed. Exposes read-only telemetry sysctls (`debug.rmb_blp_*`) and optional `-rmbprobelog`.
 - **SMU 13.0.5 `GFXCLK` floor & live telemetry** (`smu.cpp`, boot-arg `rmbmingfxclk=1600`): Adds `PPSMC_MSG_GetGfxclkFrequency` / `SetSoftMinGfxclk` / `SetHardMinGfxClk` (`debug.rmb_gfxclk`, `debug.rmb_min_gfxclk`, `debug.rmb_hardmin_gfxclk`) and boot-time `rmbmingfxclk=<400..2200>` to prevent idle `600 MHz` ramp-up lag and make desktop interaction noticeably smoother on small-UMA systems.
 - **Small-UMA VRAM/GART diagnostics & opt-in GTT overflow hook** (`probe.cpp`, `kern_start.cpp`): Exposes live `debug.rmb_alloclow_*` / `debug.rmb_alloclarge_*` counters and installs an off-by-default (`debug.rmb_gttoverflow=0`) `IOAccelResource2::allocMemory` GTT overflow experiment (`rmbgttoverflow=1|2` or `sysctl`, strictly scoped to 610M non-scanout `canFallback` resources) for ongoing 512 MB / 1 GB UMA research.
@@ -35,13 +42,13 @@ Tested on:
 - **Dual-GPU coexistence with RTX 5060 (NullMoth 3.1 / 3.4.1)**: Marks 610M `isLowPower = true` (opt-out `-rmbnoigpulowpower`) and NullMoth `NVAccel` `isRemovable = true` so Metal workloads prefer the 8 GB RTX 5060 while `WindowServer` drives the built-in eDP display on 610M.
 
 ### Known Hardware / Platform Limitations
-1. **Small UMA VRAM + 2-CU shader budget**: `WindowServer` on macOS must run on the GPU physically wired to the built-in display (610M in Hybrid mode). With 512 MB–1 GB BIOS UMA and many open HiDPI windows (or live video wallpapers at 240 Hz), 610M's 2 CUs and small VRAM pool can still cause animation stutter. Setting `rmbmingfxclk=1600` noticeably improves light-desktop smoothness; **1 GB UMA minimum** (2 GB on 32 GB RAM machines), **120 Hz** refresh rate, static wallpaper, or BIOS **Discrete GPU Direct** mode are still recommended for heavy multi-window workloads.
+1. **Small UMA VRAM + 2-CU shader budget**: `WindowServer` on macOS must run on the GPU physically wired to the built-in display (610M in Hybrid mode). Enabling **`rmbgttoverflow=3`** together with **`rmbmingfxclk=1600`** breaks through the 512 MB–1 GB BIOS UMA wall via the 6 GB GART pool (`vramFreeBytes > 300 MB`, `alloclarge_fails = 0`, smooth multi-window animations); for extreme 240 Hz multi-window/live-wallpaper loads, 610M's 2-CU shader budget still favors static wallpapers or BIOS **Discrete GPU Direct** mode.
 2. **Full ACPI S3 sleep**: Lenovo ThinkBook 16p G6 ADR BIOS only exposes S0ix Modern Standby (no ACPI S3); keep sleep-bypass boot-args (`-rmbnosleep -rmbnodispsleep -rmbnousb4sleep -rmbnohalt -rmbnomode2`) and use Display Sleep only.
 
 ## Useful Boot Arguments
 - `-rmbprobefloor`: Enable pure-EFI minimum-brightness dim floor (`0 -> 1`) for CSOT `0e77:1659` panels so dragging brightness to 0 stays dimly visible instead of turning pixels black (debug log: `-rmbprobelog`).
 - `rmbmingfxclk=1600`: Set SMU 13.0.5 soft minimum `GFXCLK` (`400..2200` MHz) at boot to eliminate 600 MHz clock-ramp stutter (`sysctl debug.rmb_gfxclk` / `debug.rmb_min_gfxclk`).
-- `rmbgttoverflow=0|1|2`: Experimental off-by-default (`0`) GTT overflow routing via `IOAccelResource2::allocMemory` (also tunable live via `sysctl debug.rmb_gttoverflow`).
+- `rmbgttoverflow=0|1|2|3`: Pooled GTT overflow routing via `IOAccelResource2::allocMemory` + `orphanedReusableSysMemoryPool` + hardware `zeroVidMemory` clear (`3` recommended on 512 MB–1 GB UMA; live tunable via `sysctl debug.rmb_gttoverflow` / `debug.rmb_gtt_gpuzero`).
 - `-rmbnodisklog`: Disable `/private/var/log/rmb-msgbuf.log` periodic kernel `fsync` logging (recommended for daily use).
 - `-rmbnoaboutdualgpu`: Disable the About This Mac dual-GPU display patch.
 - `-rmbnoalloclow` / `-rmballoclowonly`: Disable or restrict the `alloclow` VRAM retry fallback.

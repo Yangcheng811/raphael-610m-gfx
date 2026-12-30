@@ -16,7 +16,13 @@ Tested on:
 - **OS**: macOS 26.7.5 (`25G450`, OpenCore `MacBookPro16,1`)
 - **Full EFI & User Guide**: [Yangcheng811/ThinkBook-16p-2025-G6-ADR-Hackintosh (`igpu-610m-rembrandtgfx`)](https://github.com/Yangcheng811/ThinkBook-16p-2025-G6-ADR-Hackintosh/tree/igpu-610m-rembrandtgfx)
 
-## Release `v1.2.0` Highlights (New!)
+## Release `v1.2.1` Highlights (New!)
+- **Pooled GTT Overflow v2.5 — Eliminates Residual Dock / App Icon Corruption (`rmbgttcpuzero=1` + `rmbgttprunemaps=2`, enabled by default)**:
+  - **Synchronous CPU Zero + Cache Flush on Pool Hit (`rmbgttcpuzero=1`)**: Root-caused rare residual Dock icon corruption in `v1.2.0` (where CPU-access paths like `lockForCPUAccess` / `addToAperture` / `prepareInTaskWithOption` bypassed `prepare()->zeroVidMemory()`, leaving hundreds of dirty pooled `IOAccelSysMemory` hits unzeroed and racing with async `SDMA0_PAGE` `doMemset`). Now synchronously clears pooled `IOAccelSysMemory` via `IOBufferMemoryDescriptor::getBytesNoCopy()` + `IOAccelSysMemory::flushProcessorCacheForOut()` right after `accel+0xb60` `getMemory()` (`testAllEvent() == true`), clearing `needsZero` immediately and eliminating async `SDMA0_PAGE` zeroing storms;
+  - **Orphaned GPU Mapping Pruning (`rmbgttprunemaps=2`)**: Disassembly of `IOAccelMemory::createMappingInTaskAtAddressLength` confirmed stale orphaned GPU mappings could be blindly reused when `res+0x108` bit 3 is 0 (skipping `AMDAccelMemoryMap::matchOptionBits`). Calling native `IOAccelMemory::pruneOrphanedMappings()` on every pool hit guarantees a fresh `IOAccelMemoryMap` / GPU VA / AMD PTE while keeping wired RAM pooling intact — cutting `gartUsedBytes` in half (`842.8 MB` → `338.5 MB / 6.0 GB`);
+  - **Bare-metal verified on 512 MB BIOS UMA (macOS 26.7.5 `25G450`)**: **`pool_hits == cpu_zeroes == maps_pruned` (`26,735 / 26,735`, 0 gap, 0 fails)**, `vramFreeBytes = 305.2 MB / 512 MB`, `alloclarge_fails = 0`, `vramEvictionWaitTime = 0`, `Swap = 0.00M`, 93% SysMem reuse rate, 0 `gpuRestart`, and 100% clean Dock & Apps icons.
+
+## Release `v1.2.0` Highlights
 - **Pooled GTT Overflow v2 (`rmbgttoverflow=3`) — Breaks Through the 512 MB BIOS UMA Wall**:
   - Hooks `IOAccelResource2::allocMemory` strictly for the 610M accelerator (`res+0x18 == gAmdAccel`, zero impact on RTX 5060) to route eligible `0x40` textures and non-scanout `0xc0` App `IOSurface`s into Apple's native O(1) `orphanedReusableSysMemoryPool` (`accel+0xb60`), strictly aligned with native `opts=0x363`/`0x33`, `wire=true`, and `accel->0x380` event merging;
   - Protects active `AMDAccelDisplayPipe` scanout framebuffers via `AMDHWDisplay::getDisplayPipeTransactionFlip`;
@@ -48,7 +54,7 @@ Tested on:
 ## Useful Boot Arguments
 - `-rmbprobefloor`: Enable pure-EFI minimum-brightness dim floor (`0 -> 1`) for CSOT `0e77:1659` panels so dragging brightness to 0 stays dimly visible instead of turning pixels black (debug log: `-rmbprobelog`).
 - `rmbmingfxclk=1600`: Set SMU 13.0.5 soft minimum `GFXCLK` (`400..2200` MHz) at boot to eliminate 600 MHz clock-ramp stutter (`sysctl debug.rmb_gfxclk` / `debug.rmb_min_gfxclk`).
-- `rmbgttoverflow=0|1|2|3`: Pooled GTT overflow routing via `IOAccelResource2::allocMemory` + `orphanedReusableSysMemoryPool` + hardware `zeroVidMemory` clear (`3` recommended on 512 MB–1 GB UMA; live tunable via `sysctl debug.rmb_gttoverflow` / `debug.rmb_gtt_gpuzero`).
+- `rmbgttoverflow=0|1|2|3`: Pooled GTT overflow routing via `IOAccelResource2::allocMemory` + `orphanedReusableSysMemoryPool` + synchronous CPU zero/flush (`rmbgttcpuzero=1`) & orphaned GPU map pruning (`rmbgttprunemaps=2`) (`3` recommended on 512 MB–1 GB UMA; live tunable via `sysctl debug.rmb_gttoverflow`, `debug.rmb_gtt_cpuzero`, `debug.rmb_gtt_prunemaps`).
 - `-rmbnodisklog`: Disable `/private/var/log/rmb-msgbuf.log` periodic kernel `fsync` logging (recommended for daily use).
 - `-rmbnoaboutdualgpu`: Disable the About This Mac dual-GPU display patch.
 - `-rmbnoalloclow` / `-rmballoclowonly`: Disable or restrict the `alloclow` VRAM retry fallback.

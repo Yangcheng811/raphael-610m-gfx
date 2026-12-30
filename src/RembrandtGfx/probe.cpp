@@ -4,6 +4,7 @@
 //
 
 #include "rmb.hpp"
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSObject.h>
 #include <libkern/sysctl.h>
@@ -19,13 +20,15 @@ namespace {
 mach_vm_address_t orgPopulateMemorySize, orgHWMemInit, orgInitVRAMInfo, orgEnableAllocations,
 	orgSetReservedVRAMOffset, orgUpdateHWInfoClocks, orgShouldAllocScanoutDcc, orgCollectStb, orgSdmaReset, orgResetHardware, orgPageOnOff, orgDoStretch, orgDoClear, orgDoExpand,
 	orgAccelSubmitCommands, orgAllocateLargeBlocks, gAllocateNonContiguousByType, gAllocPhysicalStart, gAllocPhysicalEnd,
-	orgIOAccelAllocMemory, gSysMemWithOptions, orgGetDisplayFlip, orgZeroVidMemory;
+	orgIOAccelAllocMemory, gSysMemWithOptions, gSysMemFlushCache, gPruneOrphanedMaps, orgGetDisplayFlip, orgZeroVidMemory;
 volatile uint64_t gAmdAccel;
 int gGttOverflow, gGttMinKb = 64, gGttWsDisp, gGttPool = 1, gGttMapReuse = 1, gGttKeepBacking = 0,
-	gGttGpuZero = 1, gGttOpts = 0x363, gGttWire = 1, gGttHooked, gGttFlipHooked, gGttZeroHooked;
+	gGttCpuZero = 1, gGttPruneMaps = 2, gGttGpuZero = 0, gGttOpts = 0x363, gGttWire = 1,
+	gGttHooked, gGttFlipHooked, gGttZeroHooked;
 uint32_t gGttRouted, gGttRoutedMb, gGttRoutedC0, gGttRoutedDisp;
 uint32_t gGttPoolHits, gGttPoolMisses;
 uint32_t gGttSkipped, gGttSkipDisp, gGttSkipNoFb, gGttSkipSmall, gGttSkipWs, gGttSkipBack, gGttNeedZero;
+uint32_t gGttCpuZeroes, gGttCpuZeroFails, gGttMapsPruned;
 uint32_t gGttGpuZeroes, gGttZeroSkip;
 uint32_t gGttFails, gGttFlipRejected;
 uint32_t gScanoutW[4], gScanoutH[4], gScanoutSeen, gScanoutPipe0WH;
@@ -42,8 +45,12 @@ SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_mapreuse, CTLFLAG_RW | CTLFLAG_KERN, &gGttM
 	"RembrandtGfx GTT overflow: 1=keep orphaned GPU mappings (setFlags 1|2), 0=setFlags 1 only");
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_keepback, CTLFLAG_RW | CTLFLAG_KERN, &gGttKeepBacking, 0,
 	"RembrandtGfx GTT overflow: 1=keep resources with existing res+0x80 backing on native VRAM path");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_cpuzero, CTLFLAG_RW | CTLFLAG_KERN, &gGttCpuZero, 0,
+	"RembrandtGfx GTT overflow: 1=synchronously CPU-zero+flush reused pooled SysMemory on pool hit (default 1)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_prune_maps, CTLFLAG_RW | CTLFLAG_KERN, &gGttPruneMaps, 0,
+	"RembrandtGfx GTT overflow: prune orphaned GPU maps on pool hit (0=keep, 1=on option mismatch, 2=always)");
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_gpuzero, CTLFLAG_RW | CTLFLAG_KERN, &gGttGpuZero, 0,
-	"RembrandtGfx GTT overflow: 1=GPU-clear reused pooled SysMemory in zeroVidMemory, 0=fresh SysMem on needsZero");
+	"RembrandtGfx GTT overflow: 1=GPU-clear reused pooled SysMemory in zeroVidMemory (legacy fallback when cpuzero=0)");
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_opts, CTLFLAG_RW | CTLFLAG_KERN, &gGttOpts, 0,
 	"RembrandtGfx GTT overflow IOAccelSysMemory options (default 0x363 matching native allocMemory)");
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_wire, CTLFLAG_RW | CTLFLAG_KERN, &gGttWire, 0,
@@ -80,6 +87,12 @@ SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skip_back, CTLFLAG_RD | CTLFLAG_KERN, &gGt
 	"RembrandtGfx skipped: resource with existing res+0x80 backing memory");
 SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_need_zero, CTLFLAG_RD | CTLFLAG_KERN, &gGttNeedZero, 0,
 	"RembrandtGfx routed resources that had needsZero (res+0xf & 0x8) set");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_cpu_zeroes, CTLFLAG_RD | CTLFLAG_KERN, &gGttCpuZeroes, 0,
+	"RembrandtGfx reused pooled GTT SysMemory resources synchronously CPU-zeroed+flushed on pool hit");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_cpu_zero_fails, CTLFLAG_RD | CTLFLAG_KERN, &gGttCpuZeroFails, 0,
+	"RembrandtGfx synchronous CPU-zero failures (fell back to fresh SysMemory)");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_maps_pruned, CTLFLAG_RD | CTLFLAG_KERN, &gGttMapsPruned, 0,
+	"RembrandtGfx pool hits whose orphaned GPU mappings were pruned for fresh PTEs");
 SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_gpu_zeroes, CTLFLAG_RD | CTLFLAG_KERN, &gGttGpuZeroes, 0,
 	"RembrandtGfx reused pooled GTT SysMemory resources GPU-cleared via zeroVidMemory");
 SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_zero_skip, CTLFLAG_RD | CTLFLAG_KERN, &gGttZeroSkip, 0,
@@ -93,8 +106,78 @@ SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_scanout_wh, CTLFLAG_RD | CTLFLAG_KERN, &gS
 
 using FnIOAccelAllocMemory = bool (*)(uint64_t, uint64_t);
 using FnSysMemWithOptions = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, bool);
+using FnVoid1 = void (*)(uint64_t);
 using FnGetDisplayFlip = bool (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t);
 using FnZeroVidMemory = void (*)(uint64_t, uint64_t, uint64_t);
+
+// Synchronously zero an IOAccelSysMemory's wired backing pages on the CPU and flush the
+// processor cache for GPU visibility. Called immediately on pool hit inside allocMemory() —
+// after IOAccelOrphanedMemoryPool::getMemory() has verified testAllEvent() == true — so no
+// consumer (GPU prepare(), CPU lockForCPUAccess/addToAperture, pageon/pageoff, or aliased
+// resource views) can ever observe stale pixels from the previous owner.
+bool zeroSysMemCPU(uint64_t mem, uint64_t len) {
+	auto *md = *reinterpret_cast<IOMemoryDescriptor **>(mem + 0xd0);
+	if (!md || !len)
+		return false;
+	if (auto *bmd = OSDynamicCast(IOBufferMemoryDescriptor, md)) {
+		void *buf = bmd->getBytesNoCopy();
+		if (buf && bmd->getLength() >= len) {
+			bzero(buf, len);
+			if (gSysMemFlushCache)
+				reinterpret_cast<FnVoid1>(gSysMemFlushCache)(mem);
+			else
+				__asm__ volatile("mfence" ::: "memory");
+			return true;
+		}
+	}
+	IOMemoryMap *km = md->map();
+	if (!km)
+		return false;
+	IOVirtualAddress va = km->getVirtualAddress();
+	bool ok = false;
+	if (va && km->getLength() >= len) {
+		bzero(reinterpret_cast<void *>(va), len);
+		if (gSysMemFlushCache)
+			reinterpret_cast<FnVoid1>(gSysMemFlushCache)(mem);
+		else
+			__asm__ volatile("mfence" ::: "memory");
+		ok = true;
+	}
+	km->release();
+	return ok;
+}
+
+void maybePruneOrphanedMaps(uint64_t mem, uint64_t res, uint32_t reqAlign) {
+	if (!gPruneOrphanedMaps)
+		return;
+	int pruneMode = __atomic_load_n(&gGttPruneMaps, __ATOMIC_RELAXED);
+	if (pruneMode <= 0)
+		return;
+	int16_t numMaps = *reinterpret_cast<int16_t *>(mem + 0x5a);
+	if (numMaps <= 0)
+		return;
+	bool shouldPrune = (pruneMode >= 2);
+	if (!shouldPrune) {
+		auto **maps = *reinterpret_cast<uint64_t ***>(mem + 0x50);
+		uint32_t resOpts = *reinterpret_cast<uint32_t *>(res + 0x108);
+		for (int16_t i = 0; maps && i < numMaps; i++) {
+			uint64_t map = reinterpret_cast<uint64_t>(maps[i]);
+			if (!map)
+				continue;
+			uint64_t mapAlign = *reinterpret_cast<uint64_t *>(map + 0x80);
+			auto mapVt = *reinterpret_cast<void ***>(map);
+			auto matchOpts = reinterpret_cast<bool (*)(uint64_t, uint32_t)>(mapVt[0x120 / sizeof(void *)]);
+			if (mapAlign < reqAlign || !matchOpts(map, resOpts)) {
+				shouldPrune = true;
+				break;
+			}
+		}
+	}
+	if (shouldPrune) {
+		reinterpret_cast<FnVoid1>(gPruneOrphanedMaps)(mem);
+		__atomic_add_fetch(&gGttMapsPruned, 1, __ATOMIC_RELAXED);
+	}
+}
 
 // AMDRadeonX6000_AMDAccelResource::zeroVidMemory skips GPU zero-fill whenever map+0x10 bit 0x10
 // (isVidMem) is clear, assuming SysMemory always comes fresh from XNU VM. When a pooled GTT
@@ -198,8 +281,10 @@ bool allocPooledGttSysMem(uint64_t accel, uint64_t res, uint64_t shared, uint64_
 	uint32_t reqAlign = *reinterpret_cast<uint32_t *>(res + 0x218);
 	// Only pool resources with alignment <= 64 KB (all pooled objects get >= 64 KB GPU VA alignment
 	// so tiled textures never reuse a 4 KB-aligned orphaned GPU mapping). For needsZero resources,
-	// reuse the pool only when wrapZeroVidMemory is active to GPU-clear the recycled SysMemory.
-	bool canClearPooled = (__atomic_load_n(&gGttGpuZero, __ATOMIC_RELAXED) != 0) && (gGttZeroHooked != 0);
+	// reuse the pool only when synchronous CPU-zero (default) or GPU zeroVidMemory hook is enabled.
+	bool canCpuZero = (__atomic_load_n(&gGttCpuZero, __ATOMIC_RELAXED) != 0);
+	bool canGpuZero = (__atomic_load_n(&gGttGpuZero, __ATOMIC_RELAXED) != 0) && (gGttZeroHooked != 0);
+	bool canClearPooled = canCpuZero || canGpuZero;
 	bool usePool = (__atomic_load_n(&gGttPool, __ATOMIC_RELAXED) != 0) &&
 	               (shared != 0) && !bit30 && (!needZero || canClearPooled) && (reqAlign <= 0x10000u);
 	uint64_t mem = 0;
@@ -216,9 +301,21 @@ bool allocPooledGttSysMem(uint64_t accel, uint64_t res, uint64_t shared, uint64_
 			poolVt[0x10 / sizeof(void *)]);
 		mem = getMem(pool, shared, res, alignedSize, &match);
 	}
+	if (mem && canCpuZero) {
+		if (zeroSysMemCPU(mem, alignedSize)) {
+			__atomic_add_fetch(&gGttCpuZeroes, 1, __ATOMIC_RELAXED);
+			*reinterpret_cast<uint8_t *>(res + 0xf) &= static_cast<uint8_t>(~0x8u);
+		} else {
+			__atomic_add_fetch(&gGttCpuZeroFails, 1, __ATOMIC_RELAXED);
+			*reinterpret_cast<uint64_t *>(mem + 0x38) = 0;
+			reinterpret_cast<OSObject *>(mem)->release();
+			mem = 0;
+		}
+	}
 	if (mem) {
 		__atomic_add_fetch(&gGttPoolHits, 1, __ATOMIC_RELAXED);
 		*reinterpret_cast<uint8_t *>(res + 0xe) |= 0x4;
+		maybePruneOrphanedMaps(mem, res, reqAlign);
 	} else {
 		__atomic_add_fetch(&gGttPoolMisses, 1, __ATOMIC_RELAXED);
 		mem = reinterpret_cast<FnSysMemWithOptions>(gSysMemWithOptions)(
@@ -234,8 +331,13 @@ bool allocPooledGttSysMem(uint64_t accel, uint64_t res, uint64_t shared, uint64_
 		}
 		// Match native IOAccelResource2::allocMemory (0x14b88aaf..0x14b88b04): propagate high flag
 		// bit and merge mem+0x108 into the resource's read/write event slots via accel->0x380.
-		if (*reinterpret_cast<uint8_t *>(mem + 0xd) & 0x80u)
+		if (*reinterpret_cast<uint8_t *>(mem + 0xd) & 0x80u) {
+			if (canCpuZero && zeroSysMemCPU(mem, alignedSize)) {
+				__atomic_add_fetch(&gGttCpuZeroes, 1, __ATOMIC_RELAXED);
+				*reinterpret_cast<uint8_t *>(res + 0xf) &= static_cast<uint8_t>(~0x8u);
+			}
 			*reinterpret_cast<uint8_t *>(res + 0xe) |= 0x4;
+		}
 		uint64_t em = *reinterpret_cast<uint64_t *>(accel + 0x380);
 		uint64_t resEvents = *reinterpret_cast<uint64_t *>(res + 0x38);
 		if (em && resEvents) {
@@ -1643,6 +1745,10 @@ void probeRouteIOAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 		gGttMapReuse = argFlag ? 1 : 0;
 	if (PE_parse_boot_argn("rmbgttkeepback", &argFlag, sizeof(argFlag)))
 		gGttKeepBacking = argFlag ? 1 : 0;
+	if (PE_parse_boot_argn("rmbgttcpuzero", &argFlag, sizeof(argFlag)))
+		gGttCpuZero = argFlag ? 1 : 0;
+	if (PE_parse_boot_argn("rmbgttprunemaps", &argFlag, sizeof(argFlag)) && argFlag >= 0 && argFlag <= 2)
+		gGttPruneMaps = argFlag;
 	if (PE_parse_boot_argn("rmbgttgpuzero", &argFlag, sizeof(argFlag)))
 		gGttGpuZero = argFlag ? 1 : 0;
 	if (PE_parse_boot_argn("rmbgttopts", &argFlag, sizeof(argFlag)) && argFlag > 0)
@@ -1658,6 +1764,8 @@ void probeRouteIOAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_pool);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_mapreuse);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_keepback);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_cpuzero);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_prune_maps);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_gpuzero);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_opts);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_wire);
@@ -1677,6 +1785,9 @@ void probeRouteIOAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_ws);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_back);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_need_zero);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_cpu_zeroes);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_cpu_zero_fails);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_maps_pruned);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_gpu_zeroes);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_zero_skip);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_fails);
@@ -1687,13 +1798,22 @@ void probeRouteIOAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 		"__ZN16IOAccelSysMemory11withOptionsEP22IOGraphicsAccelerator2P4taskP14IOAccelShared2P16IOAccelResource2jyb",
 		address, size);
 	patcher.clearError();
+	gSysMemFlushCache = patcher.solveSymbol(index,
+		"__ZN16IOAccelSysMemory25flushProcessorCacheForOutEv",
+		address, size);
+	patcher.clearError();
+	gPruneOrphanedMaps = patcher.solveSymbol(index,
+		"__ZN13IOAccelMemory21pruneOrphanedMappingsEv",
+		address, size);
+	patcher.clearError();
 	KernelPatcher::RouteRequest req {
 		"__ZN16IOAccelResource211allocMemoryEP14IOAccelShared2",
 		wrapIOAccelAllocMemory, orgIOAccelAllocMemory};
 	bool ok = patcher.routeMultiple(index, &req, 1, address, size);
 	patcher.clearError();
 	gGttHooked = (ok && gSysMemWithOptions) ? 1 : 0;
-	LOG("gttoverflow v2.4: IOAccelResource2::allocMemory %s (sysMemWithOpts=%d, mode=%d, minKb=%d, wsDisp=%d, pool=%d, mapReuse=%d, keepBack=%d, gpuZero=%d, opts=%#x, wire=%d)",
-	    ok ? "hooked" : "FAILED", gSysMemWithOptions != 0, gGttOverflow, gGttMinKb, gGttWsDisp,
-	    gGttPool, gGttMapReuse, gGttKeepBacking, gGttGpuZero, gGttOpts, gGttWire);
+	LOG("gttoverflow v2.5: IOAccelResource2::allocMemory %s (sysMemWithOpts=%d, flush=%d, prune=%d, mode=%d, minKb=%d, wsDisp=%d, pool=%d, mapReuse=%d, keepBack=%d, cpuZero=%d, pruneMaps=%d, gpuZero=%d, opts=%#x, wire=%d)",
+	    ok ? "hooked" : "FAILED", gSysMemWithOptions != 0, gSysMemFlushCache != 0, gPruneOrphanedMaps != 0,
+	    gGttOverflow, gGttMinKb, gGttWsDisp, gGttPool, gGttMapReuse, gGttKeepBacking,
+	    gGttCpuZero, gGttPruneMaps, gGttGpuZero, gGttOpts, gGttWire);
 }

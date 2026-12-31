@@ -1,8 +1,8 @@
 # raphael-610m-gfx
 
-macOS graphics/display Lilu plugin (`RembrandtGfx`) ported for **AMD Raphael Radeon 610M (`1002:164e`, GC 10.3.6 / 2-CU RDNA 2)** iGPUs.
+macOS graphics/display Lilu plugin (`RembrandtGfx`) ported for **AMD Raphael (`1002:164e`, Ryzen 7000/8000HX) and Fire Range (`1002:13c0`, Ryzen 9000HX) Radeon 610M (GC 10.3.6 / 2-CU RDNA 2)** iGPUs.
 
-Forked from [caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh) (which ported Apple's Navi 23 driver stack to Rembrandt / Radeon 680M), with additional 2-CU Raphael fixes inspired by RLuf's 610M patches and `wzh4869/Radeon-680M-Hackintosh`.
+Forked from [caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh) (which ported Apple's Navi 23 driver stack to Rembrandt / Radeon 680M), with additional 2-CU Raphael/Fire Range fixes and enhancements from RLuf's 610M patches, `wzh4869/Radeon-680M-Hackintosh`, and [Game-5040/gpumux-610m-macos](https://github.com/Game-5040/gpumux-610m-macos) (GPL-2.0).
 
 > [!CAUTION]
 > **`v0.1.0-alpha` 存在严重 Bug（请勿使用） / `v0.1.0-alpha` has severe bugs — DO NOT USE**
@@ -16,7 +16,24 @@ Tested on:
 - **OS**: macOS 26.7.5 (`25G450`, OpenCore `MacBookPro16,1`)
 - **Full EFI & User Guide**: [Yangcheng811/ThinkBook-16p-2025-G6-ADR-Hackintosh (`igpu-610m-rembrandtgfx`)](https://github.com/Yangcheng811/ThinkBook-16p-2025-G6-ADR-Hackintosh/tree/igpu-610m-rembrandtgfx)
 
-## Release `v1.2.1` Highlights (New!)
+## Release `v1.3.0` Highlights (New!)
+Community-contributed Fire Range & small-UMA improvements audited and ported from [@Game-5040](https://github.com/Game-5040) ([`Game-5040/gpumux-610m-macos`](https://github.com/Game-5040/gpumux-610m-macos), GPL-2.0; [`raphael-610m-gfx#1`](https://github.com/Yangcheng811/raphael-610m-gfx/issues/1)):
+- **AMD Fire Range 610M (`1002:13c0`, Ryzen 9000HX) Support** (`kern_start.cpp`): Recognizes and spoofs `1002:13c0` alongside `1002:164e` (Raphael) and `1002:1681` (Rembrandt) with zero regression on existing Raphael hardware.
+- **`WindowServer` VRAM Fast-Path Layered Over GTT v2.5 + O(1) Native VRAM Telemetry** (`probe.cpp`, default ON `cap=180 MB`, opt-out `-rmbnowsvram`):
+  - Keeps hot non-displayable `WindowServer` compositing surfaces (`!isDisp && canFb`) in fast native VRAM up to `rmbgttwscap` (default `180 MB`, `64..448 MB`) while enforcing a `64 MB` free-VRAM safety floor against scanout starvation, routing remaining large surfaces through GTT v2.5 (`cpu_zeroes == pool_hits == maps_pruned`, zero icon duplication);
+  - Reads live free/used VRAM directly from `AMDRadeonX6000_AMDHWMemory::totalFreeMemory()` (lock-free O(1), no hash-table overhead) and exposes `sysctl debug.rmb_vram_free_mb`, `debug.rmb_vram_used_mb`, `debug.rmb_gtt_ws_vram`, `debug.rmb_gtt_ws_cap_mb`, and `debug.rmb_gtt_skip_ws_vram`;
+  - Adds opt-in Metal working-set budget override (`rmbworkingset=<512..8192>`, default `0` = stock; live `sysctl debug.rmb_workingset_mb`).
+- **eDP FEC-Only Clear (`-rmbkeepdsc`), True Display-Off Backlight, DMUB Reset Race Fix, & SMU Sleep Downclock** (`display.cpp`, `dmub.cpp`, `smu.cpp`, `firmware.cpp`):
+  - **`-rmbkeepdsc`** (opt-in, default untouched so existing 240 Hz setups have zero regression): hooks `AmdAgdcServices::getCapabilitiesOfPort` to clear only FEC bit 10 (`0x0400`) while preserving DSC bit 12 (`0x1000`), enabling 240 Hz eDP DSC + zero wake flash on S0ix laptops (use `-rmbnofecdsc` to clear both `0x1400`, or `-rmbkeepfec` to bypass);
+  - **True display/sleep backlight power-off** (opt-out `-rmbnobloff`): zeroes `BL_PWM_CNTL` duty and clears `PANEL_BLON` (`PsCntl` bit 0) while keeping `VDD` (bit 4) on, prevents `savePwrseq0()` from saving off/zero-duty states, and stays fully compatible with `-rmbprobefloor` (CSOT `0e77:1659` 0-bar floor);
+  - **DMUB reset/stall race fix**: synchronously mirrors `DMCUB_CNTL2`/`DMUIF_SOFT_RESET` on DAL reset and guards `checkDmubStall()` `RDPCSTX0`/`RDPCSTX1` MMIO reads behind `phyPollOn()`;
+  - **SMU 400 MHz sleep downclock** (opt-out `-rmbnosleepclk`): drops configured `rmbmingfxclk` / `rmbgfxclk` floor back to `400 MHz` during sleep and restores it on `WillPowerOn` / `HasPoweredOn` (`debug.rmb_smu_sleep_drops`, `debug.rmb_smu_wake_restores`).
+- **Opt-In Per-Process `WindowServer` `AMD610MShim` Hook (`rmbqcshim=1`, default OFF)** (`probe.cpp`):
+  - Safely redirects `MetalPluginName` / `MetalPluginClassName` via `IORegistryEntry::copyProperty` strictly for `WindowServer` (keeping `Safari`/`WebKit.GPU` on stock `AMDRadeonX6000MTLDriver` with zero sandbox denials and zero `os.dmgs1` `QuartzCore` mutation).
+- **Dual-GPU Surgical PAT `PA6=WB` Verification** (OpenCore `Kernel -> Patch`, not in kext):
+  - Bare-metal verified on ThinkBook 16p 2025 (macOS 26.7.5 `25G450`, 610M + RTX 5060 NullMoth 3.4.1): replacing `Algrey / Zormeister` (`PA6=0x07 UC-`) with `Find: 89c081e2ffff00ff81ca000001000f30` → `Replace: 89c081e2ffff00ff81ca000006000f30` (`PA6=0x06 WB`, preserving `PA2/3/7=UC-/UC`) accelerates 610M VRAM/GART while keeping RTX 5060 `NVRM` MMIO (`caching=1 UC`) 100% intact.
+
+## Release `v1.2.1` Highlights
 - **Pooled GTT Overflow v2.5 — Eliminates Residual Dock / App Icon Corruption (`rmbgttcpuzero=1` + `rmbgttprunemaps=2`, enabled by default)**:
   - **Synchronous CPU Zero + Cache Flush on Pool Hit (`rmbgttcpuzero=1`)**: Root-caused rare residual Dock icon corruption in `v1.2.0` (where CPU-access paths like `lockForCPUAccess` / `addToAperture` / `prepareInTaskWithOption` bypassed `prepare()->zeroVidMemory()`, leaving hundreds of dirty pooled `IOAccelSysMemory` hits unzeroed and racing with async `SDMA0_PAGE` `doMemset`). Now synchronously clears pooled `IOAccelSysMemory` via `IOBufferMemoryDescriptor::getBytesNoCopy()` + `IOAccelSysMemory::flushProcessorCacheForOut()` right after `accel+0xb60` `getMemory()` (`testAllEvent() == true`), clearing `needsZero` immediately and eliminating async `SDMA0_PAGE` zeroing storms;
   - **Orphaned GPU Mapping Pruning (`rmbgttprunemaps=2`)**: Disassembly of `IOAccelMemory::createMappingInTaskAtAddressLength` confirmed stale orphaned GPU mappings could be blindly reused when `res+0x108` bit 3 is 0 (skipping `AMDAccelMemoryMap::matchOptionBits`). Calling native `IOAccelMemory::pruneOrphanedMappings()` on every pool hit guarantees a fresh `IOAccelMemoryMap` / GPU VA / AMD PTE while keeping wired RAM pooling intact — cutting `gartUsedBytes` in half (`842.8 MB` → `338.5 MB / 6.0 GB`);
@@ -53,8 +70,13 @@ Tested on:
 
 ## Useful Boot Arguments
 - `-rmbprobefloor`: Enable pure-EFI minimum-brightness dim floor (`0 -> 1`) for CSOT `0e77:1659` panels so dragging brightness to 0 stays dimly visible instead of turning pixels black (debug log: `-rmbprobelog`).
-- `rmbmingfxclk=1600`: Set SMU 13.0.5 soft minimum `GFXCLK` (`400..2200` MHz) at boot to eliminate 600 MHz clock-ramp stutter (`sysctl debug.rmb_gfxclk` / `debug.rmb_min_gfxclk`).
+- `rmbmingfxclk=1600` / `rmbgfxclk=1800`: Set SMU 13.0.5 soft/hard minimum `GFXCLK` (`400..2200` MHz) at boot to eliminate 600 MHz clock-ramp stutter; automatically drops to `400 MHz` during sleep and restores on wake (opt-out: `-rmbnosleepclk`; live `sysctl debug.rmb_gfxclk`, `debug.rmb_min_gfxclk`, `debug.rmb_hardmin_gfxclk`).
 - `rmbgttoverflow=0|1|2|3`: Pooled GTT overflow routing via `IOAccelResource2::allocMemory` + `orphanedReusableSysMemoryPool` + synchronous CPU zero/flush (`rmbgttcpuzero=1`) & orphaned GPU map pruning (`rmbgttprunemaps=2`) (`3` recommended on 512 MB–1 GB UMA; live tunable via `sysctl debug.rmb_gttoverflow`, `debug.rmb_gtt_cpuzero`, `debug.rmb_gtt_prunemaps`).
+- `rmbgttwsvram=1` / `rmbgttwscap=180` / `-rmbnowsvram`: Control `WindowServer` VRAM fast-path cap (`64..448` MB, default `180` MB with `64 MB` free-VRAM safety floor; live `sysctl debug.rmb_gtt_ws_vram`, `debug.rmb_gtt_ws_cap_mb`, `debug.rmb_vram_free_mb`, `debug.rmb_vram_used_mb`).
+- `rmbworkingset=<512..8192>`: Opt-in Metal working-set budget override (default `0` = stock; live `sysctl debug.rmb_workingset_mb`).
+- `-rmbkeepdsc` / `-rmbnofecdsc` / `-rmbkeepfec`: Opt-in eDP AGDC capability filter (`-rmbkeepdsc` clears FEC bit 10 while preserving DSC bit 12 for 240 Hz + zero-flash S0ix wake; `-rmbnofecdsc` clears both `0x1400`).
+- `-rmbnobloff`: Disable true display/sleep backlight power-off (`BL_PWM_CNTL=0` + `PANEL_BLON=0` keeping VDD).
+- `rmbqcshim=1` / `-rmbnoqcshim`: Opt-in per-process `WindowServer`-only redirect to `/Library/GPUBundles/AMD610MShim` (requires separate userspace bundle installation; default OFF).
 - `-rmbnodisklog`: Disable `/private/var/log/rmb-msgbuf.log` periodic kernel `fsync` logging (recommended for daily use).
 - `-rmbnoaboutdualgpu`: Disable the About This Mac dual-GPU display patch.
 - `-rmbnoalloclow` / `-rmballoclowonly`: Disable or restrict the `alloclow` VRAM retry fallback.
@@ -82,6 +104,7 @@ See upstream `src/RembrandtGfx/Makefile` (requires `cctools` `ld64`, `MacKernelS
 ## Contributors
 
 - **[@Yangcheng811](https://github.com/Yangcheng811)** — Raphael 610M port, ThinkBook 16p 2025 (G6 ADR / `21U0`) bare-metal testing & maintenance
+- **[@Game-5040](https://github.com/Game-5040)** ([`gpumux-610m-macos`](https://github.com/Game-5040/gpumux-610m-macos), GPL-2.0) — AMD Fire Range (`1002:13c0`) support, `WS VRAM Fast-Path`, `-rmbkeepdsc` eDP FEC-only clear, true display-off backlight, DMUB reset race fix, SMU sleep 400 MHz downclock, Surgical PAT `PA6=WB` verification, and `WindowServer`-only `AMD610MShim` architecture
 - **Google Antigravity (Gemini)** — Driver porting, dual-GPU bring-up, SMU/VRAM engineering & release maintenance
 - **OpenAI Codex** — `CoreDisplay` / `AppleBacklight` reverse-engineering and the CSOT `0e77:1659` pure-EFI minimum-brightness floor patch (`-rmbprobefloor`)
 

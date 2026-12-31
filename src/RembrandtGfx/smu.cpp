@@ -33,8 +33,12 @@ uint32_t PPSMC_MSG_GetSmuVersion = 0x02;
 uint32_t PPSMC_MSG_SetSoftMinGfxclk = 0x08;
 uint32_t PPSMC_MSG_GfxDeviceDriverReset = 0x0A;
 uint32_t PPSMC_MSG_GetGfxclkFrequency = 0x0F;
+uint32_t PPSMC_MSG_SetSoftMaxGfxClk = 0x14;
 uint32_t PPSMC_MSG_SetHardMinGfxClk = 0x15;
+uint32_t PPSMC_MSG_AllowGfxOff = 0x16;
 uint32_t PPSMC_MSG_DisallowGfxOff = 0x17;
+volatile bool gSmuSleepDropped;
+volatile uint32_t gSmuSleepDrops, gSmuWakeRestores;
 
 static uint32_t smuRead(uint32_t reg) {
 	return gUseSmn ? smnRead(reg << 2) : mmioRead(reg);
@@ -117,6 +121,7 @@ int sysctlSetMinClk(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl
 		gSmuHardMinClk = val;
 	else
 		gSmuSoftMinClk = val;
+	__atomic_store_n(&gSmuSleepDropped, false, __ATOMIC_RELEASE);
 	return 0;
 }
 
@@ -126,6 +131,12 @@ SYSCTL_PROC(_debug, OID_AUTO, rmb_min_gfxclk, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
             nullptr, 0, sysctlSetMinClk, "I", "RembrandtGfx SMU SetSoftMinGfxclk (0 or 400..2200 MHz)");
 SYSCTL_PROC(_debug, OID_AUTO, rmb_hardmin_gfxclk, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN,
             nullptr, 1, sysctlSetMinClk, "I", "RembrandtGfx SMU SetHardMinGfxClk (0 or 400..2200 MHz)");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_smu_sleep_drops, CTLFLAG_RD | CTLFLAG_KERN,
+            const_cast<uint32_t *>(&gSmuSleepDrops), 0,
+            "RembrandtGfx SMU sleep 400 MHz downclock count");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_smu_wake_restores, CTLFLAG_RD | CTLFLAG_KERN,
+            const_cast<uint32_t *>(&gSmuWakeRestores), 0,
+            "RembrandtGfx SMU wake min-gfxclk restore count");
 
 uint8_t gContext[0x100];  // opaque handle handed back to TTL
 
@@ -183,6 +194,7 @@ uint64_t smuSwInit(uint64_t in, uint64_t out, uint64_t, uint64_t, uint64_t, uint
 		RegArg = MP1Base + 0x292;
 		RegResp = MP1Base + 0x29a;
 		PPSMC_MSG_GfxDeviceDriverReset = 0x11;
+		PPSMC_MSG_AllowGfxOff = 0x19;
 		PPSMC_MSG_DisallowGfxOff = 0x1A;
 		arg = 0;
 		resp = sendMsg(PPSMC_MSG_GetSmuVersion, arg);
@@ -227,6 +239,17 @@ uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_
 			if (resp == 1)
 				gSmuSoftMinClk = bootMin;
 			LOG("smu_hw_init: rmbmingfxclk=%d MHz -> SetSoftMinGfxclk resp=%u arg=%#x", bootMin, resp, arg);
+		}
+		// Game-5040 alias: rmbgfxclk=<MHz> sets HardMin + SoftMax(2200) for Fire Range / Raphael.
+		int bootHard = 0;
+		if (PE_parse_boot_argn("rmbgfxclk", &bootHard, sizeof(bootHard)) && bootHard >= 400 && bootHard <= 2200) {
+			uint32_t maxArg = 2200u;
+			sendMsg(PPSMC_MSG_SetSoftMaxGfxClk, maxArg, 200);
+			uint32_t arg = static_cast<uint32_t>(bootHard);
+			auto resp = sendMsg(PPSMC_MSG_SetHardMinGfxClk, arg, 200);
+			if (resp == 1)
+				gSmuHardMinClk = bootHard;
+			LOG("smu_hw_init: rmbgfxclk=%d MHz -> SetHardMinGfxClk resp=%u arg=%#x", bootHard, resp, arg);
 		}
 	}
 	applyGcGolden();
@@ -283,6 +306,73 @@ void smuExitReset(const char *tag) {
 	    mmioRead(0x1260 + 0x0da4), mmioRead(0x1260 + 0x0f48), smuRead(RegResp));
 }
 
+// Sleep 400 MHz downclock & wake restore (credit: Game-5040/gpumux-610m-macos, GPL-2.0).
+// Drops configured SoftMin/HardMin floor back to 400 MHz during sleep and restores on wake.
+// Opt-out: -rmbnosleepclk.
+void smuSleepGfxClk(bool sleeping, const char *why) {
+	if (checkKernelArgument("-rmbnosleepclk") || !gSmuReady || !gUseSmn || !mmioAvailable())
+		return;
+	int softWant = gSmuSoftMinClk;
+	int hardWant = gSmuHardMinClk;
+	if (softWant <= 400 && hardWant <= 400)
+		return;
+	if (sleeping) {
+		if (__atomic_exchange_n(&gSmuSleepDropped, true, __ATOMIC_ACQ_REL))
+			return;
+		bool ok = true;
+		if (softWant > 400) {
+			uint32_t arg = 400u;
+			uint32_t r = sendMsg(PPSMC_MSG_SetSoftMinGfxclk, arg, 200);
+			LOG("smuclk(%s): sleep SetSoftMinGfxclk(400 MHz) resp=%u", why ? why : "?", r);
+			ok &= (r == 1);
+		}
+		if (hardWant > 400) {
+			uint32_t arg = 400u;
+			uint32_t r = sendMsg(PPSMC_MSG_SetHardMinGfxClk, arg, 200);
+			LOG("smuclk(%s): sleep SetHardMinGfxClk(400 MHz) resp=%u", why ? why : "?", r);
+			ok &= (r == 1);
+		}
+		if (ok)
+			__atomic_add_fetch(&gSmuSleepDrops, 1u, __ATOMIC_RELAXED);
+		else
+			__atomic_store_n(&gSmuSleepDropped, false, __ATOMIC_RELEASE);
+	} else {
+		if (!__atomic_exchange_n(&gSmuSleepDropped, false, __ATOMIC_ACQ_REL))
+			return;
+		bool ok = true;
+		if (softWant > 400) {
+			uint32_t arg = static_cast<uint32_t>(softWant);
+			uint32_t r = sendMsg(PPSMC_MSG_SetSoftMinGfxclk, arg, 200);
+			LOG("smuclk(%s): wake SetSoftMinGfxclk(%d MHz) resp=%u", why ? why : "?", softWant, r);
+			ok &= (r == 1);
+		}
+		if (hardWant > 400) {
+			uint32_t maxArg = 2200u;
+			sendMsg(PPSMC_MSG_SetSoftMaxGfxClk, maxArg, 200);
+			uint32_t arg = static_cast<uint32_t>(hardWant);
+			uint32_t r = sendMsg(PPSMC_MSG_SetHardMinGfxClk, arg, 200);
+			LOG("smuclk(%s): wake SetHardMinGfxClk(%d MHz) resp=%u", why ? why : "?", hardWant, r);
+			ok &= (r == 1);
+		}
+		if (ok)
+			__atomic_add_fetch(&gSmuWakeRestores, 1u, __ATOMIC_RELAXED);
+		else
+			__atomic_store_n(&gSmuSleepDropped, true, __ATOMIC_RELEASE);
+	}
+}
+
+void smuAllowGfxOff(const char *when) {
+	smuSleepGfxClk(true, "pre-sleep");
+	uint32_t arg = 0;
+	auto resp = sendMsg(PPSMC_MSG_AllowGfxOff, arg, 1000);
+	LOG("%s: AllowGfxOff(0x%x) resp %u arg %#x", when, PPSMC_MSG_AllowGfxOff, resp, arg);
+}
+
+void smuDisallowGfxOff(const char *when) {
+	disableGfxOff(when);
+	smuSleepGfxClk(false, "wake");
+}
+
 void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	if (!gSmuLock)
 		gSmuLock = IOLockAlloc();
@@ -292,6 +382,8 @@ void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
 		sysctl_register_oid(&sysctl__debug_rmb_gfxclk);
 		sysctl_register_oid(&sysctl__debug_rmb_min_gfxclk);
 		sysctl_register_oid(&sysctl__debug_rmb_hardmin_gfxclk);
+		sysctl_register_oid(&sysctl__debug_rmb_smu_sleep_drops);
+		sysctl_register_oid(&sysctl__debug_rmb_smu_wake_restores);
 	}
 	KernelPatcher::RouteRequest requests[] {
 		{"_smu_sw_init", smuSwInit},

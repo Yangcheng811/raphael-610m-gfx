@@ -10,6 +10,8 @@
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 
+volatile bool gInSleepDown;
+
 namespace {
 
 struct Substitution {
@@ -58,27 +60,49 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
 			LOG("sleep: from dark wake (capability change drops CPU)");
 		vramCrcStep("sleep");
 		diskLogSleep(true);
+		gInSleepDown = true;
 		gKiqSleepSkip = true;
+		backlightSetPower(false, "sleep");
+		smuSleepGfxClk(true, "sleep");
 		edpAllowPowerOff("sleep");
 		gWakeWatchArmed = true;
 		gWakePost = true;
 		gEdpLinkPause = true;
 	}
+	else if (type == kIOMessageSystemWillPowerOn) {
+		gInSleepDown = false;
+		gKiqSleepSkip = false;
+		edpAllowPowerOff(nullptr);  // block wake-training eDP POWER_OFF before FB0::doWake()
+		backlightSetPower(true, "WillPowerOn");
+		smuSleepGfxClk(false, "WillPowerOn");
+		LOG("wake: WillPowerOn -> KIQ skip cleared, backlight & SMU clock restored");
+	}
 	else if (type == kIOMessageSystemHasPoweredOn) {
 		diskLogSleep(false);
+		gInSleepDown = false;
 		gKiqSleepSkip = false;
 		edpAllowPowerOff(nullptr);  // aborted or finished sleep: wake training OFFs must stay NULLed
+		backlightSetPower(true, "HasPoweredOn");
+		smuSleepGfxClk(false, "HasPoweredOn");
 		panelWakeWatch();
 		gEdpLinkPause = false;
 		gEdpLinkKick = true;
 		vramCrcStep("full wake");
 	}
-	else if (cpuCapChange(type, arg, true)) {
-		// Resumed into dark wake: the sleep-entry panic clock must stop here (10-27 false panic
-		// 38 s after a WillSleep with two dark wakes and no HasPoweredOn in between).
-		LOG("wake: dark wake (capability change brings CPU back)");
-		vramCrcStep("dark wake");
-		diskLogSleep(false);
+	else if (type == kIOMessageSystemCapabilityChange && arg) {
+		auto *c = reinterpret_cast<const IOPMSystemCapabilityChangeParameters *>(arg);
+		bool toCpu = (c->toCapabilities & kIOPMSystemCapabilityCPU) && !(c->fromCapabilities & kIOPMSystemCapabilityCPU);
+		if (toCpu) {
+			// Clear on both WillChange and DidChange (Dark Wake does not always fire WillPowerOn).
+			gInSleepDown = false;
+			gKiqSleepSkip = false;
+			edpAllowPowerOff(nullptr);
+			if (c->changeFlags & kIOPMSystemCapabilityDidChange) {
+				LOG("wake: dark wake (capability change brings CPU back)");
+				vramCrcStep("dark wake");
+				diskLogSleep(false);
+			}
+		}
 	}
 	// Power off: skip the PSP teardown + SMU MODE2. They only existed so the next VM start in the same
 	// host boot could re-init the PSP (dropped); on bare metal PSP/SMU are platform-wide and a MODE2
@@ -158,6 +182,8 @@ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d, 
 		gartSave();
 	}
 	vramCrcStep("psp-sleep");
+	if (checkKernelArgument("-rmballowgfxoff"))
+		smuAllowGfxOff("psp-sleep");
 	return r;
 }
 

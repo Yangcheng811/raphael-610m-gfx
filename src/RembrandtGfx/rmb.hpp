@@ -33,6 +33,9 @@ void smnWrite(uint32_t byteAddr, uint32_t value);
 void applyGcGolden();
 void haltGfxEngines(const char *why);
 void smuExitReset(const char *tag);
+void smuAllowGfxOff(const char *when);
+void smuDisallowGfxOff(const char *when);
+void smuSleepGfxClk(bool sleeping, const char *why);
 void startGoldenGuard();
 void diskLogStart(KernelPatcher &patcher);
 void dumpAmdMca();
@@ -57,6 +60,8 @@ inline bool sleepEntering(UInt32 type, void *arg) {
 }
 // WillSleep..startKIQ/wake: Apple's KIQ submits fail at once instead of waiting 5 s on the MEC.
 extern volatile bool gKiqSleepSkip;
+// True between sleepEntering() and wake/HasPoweredOn (shared across firmware.cpp & display.cpp).
+extern volatile bool gInSleepDown;
 void diskLogSync(unsigned ms);
 void syncSdmaAddrConfig(const char *when);
 void dmubPollerStart();
@@ -68,6 +73,8 @@ uint32_t vbiosSmcLastArg();
 void edpPanelPowerLost();
 // System shutdown/sleep is coming: let DAL turn the eDP panel off for real (nullptr: stop).
 void edpAllowPowerOff(const char *why);
+// Turn eDP backlight (BL_PWM duty + PANEL_BLON bit 0) off for display/system sleep without cutting VDD.
+void backlightSetPower(bool on, const char *why);
 // Send the panel power-off DAL sent earlier (and we NULLed) ourselves, before shutdown resets the GPU.
 void edpPowerOffNow(const char *why);
 // Post-S3: re-trigger a panel connect if WindowServer leaves the display on with no OTG running.

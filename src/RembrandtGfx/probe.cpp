@@ -6,10 +6,13 @@
 #include "rmb.hpp"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IORegistryEntry.h>
 #include <libkern/c++/OSObject.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/sysctl.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 extern "C" unsigned int ml_phys_read_64(addr64_t paddr64);
 
@@ -20,25 +23,84 @@ namespace {
 mach_vm_address_t orgPopulateMemorySize, orgHWMemInit, orgInitVRAMInfo, orgEnableAllocations,
 	orgSetReservedVRAMOffset, orgUpdateHWInfoClocks, orgShouldAllocScanoutDcc, orgCollectStb, orgSdmaReset, orgResetHardware, orgPageOnOff, orgDoStretch, orgDoClear, orgDoExpand,
 	orgAccelSubmitCommands, orgAllocateLargeBlocks, gAllocateNonContiguousByType, gAllocPhysicalStart, gAllocPhysicalEnd,
-	orgIOAccelAllocMemory, gSysMemWithOptions, gSysMemFlushCache, gPruneOrphanedMaps, orgGetDisplayFlip, orgZeroVidMemory;
-volatile uint64_t gAmdAccel;
-int gGttOverflow, gGttMinKb = 64, gGttWsDisp, gGttPool = 1, gGttMapReuse = 1, gGttKeepBacking = 0,
-	gGttCpuZero = 1, gGttPruneMaps = 2, gGttGpuZero = 0, gGttOpts = 0x363, gGttWire = 1,
+	orgIOAccelAllocMemory, gSysMemWithOptions, gSysMemFlushCache, gPruneOrphanedMaps, orgGetDisplayFlip, orgZeroVidMemory,
+	gTotalFreeMemFn, orgPopulateAccelConfig, orgTotalTextureMemory, orgSetDriverBundleNames,
+	orgCopyPropertyCStr, orgCopyPropertySym;
+volatile uint64_t gAmdAccel, gHwMem, gHwMemInitFree, gOrigConfigVram;
+int gGttOverflow, gGttMinKb = 64, gGttWsDisp, gGttWsVram = 1, gGttWsCapMb = 180, gGttPool = 1,
+	gGttMapReuse = 1, gGttKeepBacking = 0, gGttCpuZero = 1, gGttPruneMaps = 2, gGttGpuZero = 0,
+	gGttOpts = 0x363, gGttWire = 1, gWorkingSetMb = 0, gQcShimWanted = 0, gQcShimApplied = 0,
 	gGttHooked, gGttFlipHooked, gGttZeroHooked;
 uint32_t gGttRouted, gGttRoutedMb, gGttRoutedC0, gGttRoutedDisp;
 uint32_t gGttPoolHits, gGttPoolMisses;
-uint32_t gGttSkipped, gGttSkipDisp, gGttSkipNoFb, gGttSkipSmall, gGttSkipWs, gGttSkipBack, gGttNeedZero;
+uint32_t gGttSkipped, gGttSkipDisp, gGttSkipNoFb, gGttSkipSmall, gGttSkipWs, gGttSkipWsVram, gGttSkipBack, gGttNeedZero;
 uint32_t gGttCpuZeroes, gGttCpuZeroFails, gGttMapsPruned;
 uint32_t gGttGpuZeroes, gGttZeroSkip;
-uint32_t gGttFails, gGttFlipRejected;
+uint32_t gGttFails, gGttFlipRejected, gQcShimWsHits;
 uint32_t gScanoutW[4], gScanoutH[4], gScanoutSeen, gScanoutPipe0WH;
 uint64_t gGttRoutedBytes;
+
+inline uint64_t vramFreeBytesNow() {
+	uint64_t hm = __atomic_load_n(&gHwMem, __ATOMIC_ACQUIRE);
+	if (!hm || !gTotalFreeMemFn)
+		return 0;
+	return reinterpret_cast<uint64_t (*)(uint64_t)>(gTotalFreeMemFn)(hm);
+}
+
+inline uint64_t vramUsedBytesNow(uint64_t freeB) {
+	uint64_t initFree = __atomic_load_n(&gHwMemInitFree, __ATOMIC_ACQUIRE);
+	return (initFree > freeB) ? (initFree - freeB) : 0;
+}
+
+int sysctlVramFreeMb(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+	uint64_t freeB = vramFreeBytesNow();
+	int mb = static_cast<int>(freeB >> 20);
+	return sysctl_handle_int(oidp, &mb, 0, req);
+}
+
+int sysctlVramUsedMb(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+	uint64_t freeB = vramFreeBytesNow();
+	int mb = static_cast<int>(vramUsedBytesNow(freeB) >> 20);
+	return sysctl_handle_int(oidp, &mb, 0, req);
+}
+
+int sysctlWorkingSet(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+	int val = __atomic_load_n(&gWorkingSetMb, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (val < 0) val = 0;
+	if (val > 0 && val < 512) val = 512;
+	if (val > 8192) val = 8192;
+	__atomic_store_n(&gWorkingSetMb, val, __ATOMIC_RELAXED);
+	uint64_t accel = __atomic_load_n(&gAmdAccel, __ATOMIC_ACQUIRE);
+	uint64_t orig = __atomic_load_n(&gOrigConfigVram, __ATOMIC_ACQUIRE);
+	if (accel && orig) {
+		uint64_t bytes = val > 0 ? (static_cast<uint64_t>(val) << 20) : orig;
+		*reinterpret_cast<uint64_t *>(accel + 0xca8) = bytes;
+		LOG("workingset: live accel+0xca8 -> %llu MB", bytes >> 20);
+	}
+	return 0;
+}
+
 SYSCTL_INT(_debug, OID_AUTO, rmb_gttoverflow, CTLFLAG_RW | CTLFLAG_KERN, &gGttOverflow, 0,
 	"RembrandtGfx small-UMA pooled GTT overflow (0=off, 1=0x40, 2=0x40+0xc0, 3=+app displayable IOSurface)");
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_min_kb, CTLFLAG_RW | CTLFLAG_KERN, &gGttMinKb, 0,
 	"RembrandtGfx GTT overflow min resource size in KB (default 64)");
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_ws_disp, CTLFLAG_RW | CTLFLAG_KERN, &gGttWsDisp, 0,
 	"RembrandtGfx mode 3: 0=keep all WindowServer displayable in VRAM, 1=only keep scanout-sized WS surfaces");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_ws_vram, CTLFLAG_RW | CTLFLAG_KERN, &gGttWsVram, 0,
+	"RembrandtGfx WS VRAM fast-path: 1=keep WindowServer !isDisp surfaces in VRAM below cap (credit: Game-5040)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_ws_cap_mb, CTLFLAG_RW | CTLFLAG_KERN, &gGttWsCapMb, 0,
+	"RembrandtGfx WS VRAM fast-path live VRAM cap in MB (default 180, range 64..448)");
+SYSCTL_PROC(_debug, OID_AUTO, rmb_vram_free_mb, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_KERN,
+	nullptr, 0, sysctlVramFreeMb, "I", "RembrandtGfx live AMDHWMemory free VRAM (MB)");
+SYSCTL_PROC(_debug, OID_AUTO, rmb_vram_used_mb, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_KERN,
+	nullptr, 0, sysctlVramUsedMb, "I", "RembrandtGfx live AMDHWMemory used VRAM (MB)");
+SYSCTL_PROC(_debug, OID_AUTO, rmb_workingset_mb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN,
+	nullptr, 0, sysctlWorkingSet, "I", "RembrandtGfx Metal working-set budget in MB (0=stock, 512..8192)");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_qcshim_hits, CTLFLAG_RD | CTLFLAG_KERN, &gQcShimWsHits, 0,
+	"RembrandtGfx per-process WindowServer AMD610MShim redirects");
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_pool, CTLFLAG_RW | CTLFLAG_KERN, &gGttPool, 0,
 	"RembrandtGfx GTT overflow: 1=reuse orphanedReusableSysMemoryPool (accel+0xb60), 0=fresh SysMem");
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_mapreuse, CTLFLAG_RW | CTLFLAG_KERN, &gGttMapReuse, 0,
@@ -83,6 +145,8 @@ SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skip_small, CTLFLAG_RD | CTLFLAG_KERN, &gG
 	"RembrandtGfx skipped: below rmb_gtt_min_kb");
 SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skip_ws, CTLFLAG_RD | CTLFLAG_KERN, &gGttSkipWs, 0,
 	"RembrandtGfx skipped: protected WindowServer scanout surface");
+SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skip_ws_vram, CTLFLAG_RD | CTLFLAG_KERN, &gGttSkipWsVram, 0,
+	"RembrandtGfx skipped: WindowServer !isDisp surface kept in VRAM fast-path");
 SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_skip_back, CTLFLAG_RD | CTLFLAG_KERN, &gGttSkipBack, 0,
 	"RembrandtGfx skipped: resource with existing res+0x80 backing memory");
 SYSCTL_UINT(_debug, OID_AUTO, rmb_gtt_need_zero, CTLFLAG_RD | CTLFLAG_KERN, &gGttNeedZero, 0,
@@ -390,7 +454,32 @@ bool wrapIOAccelAllocMemory(uint64_t res, uint64_t shared) {
 					__atomic_add_fetch(&gGttSkipped, 1, __ATOMIC_RELAXED);
 				} else if (!isDisp) {
 					if (canFb) {
-						routeIt = true;
+						// WS VRAM Fast-Path (credit: Game-5040/gpumux-610m-macos, GPL-2.0):
+						// Keep WindowServer non-displayable compositing surfaces in fast native VRAM
+						// up to rmb_gtt_ws_cap_mb while preserving a 64 MB free-VRAM safety floor.
+						bool keepWsVram = false;
+						if (__atomic_load_n(&gGttWsVram, __ATOMIC_RELAXED) != 0 &&
+						    __atomic_load_n(&gHwMem, __ATOMIC_ACQUIRE) != 0 && gTotalFreeMemFn) {
+							char pname[20] {};
+							proc_selfname(pname, sizeof(pname));
+							if (!strncmp(pname, "WindowServer", 12)) {
+								int capMb = __atomic_load_n(&gGttWsCapMb, __ATOMIC_RELAXED);
+								uint64_t capBytes = (capMb >= 64 && capMb <= 448)
+								                        ? (static_cast<uint64_t>(capMb) << 20)
+								                        : 0;
+								uint64_t freeB = vramFreeBytesNow();
+								uint64_t usedB = vramUsedBytesNow(freeB);
+								constexpr uint64_t kSafetyFree = 64ULL << 20;
+								if (capBytes && usedB + sz <= capBytes && freeB >= sz + kSafetyFree)
+									keepWsVram = true;
+							}
+						}
+						if (keepWsVram) {
+							__atomic_add_fetch(&gGttSkipWsVram, 1, __ATOMIC_RELAXED);
+							__atomic_add_fetch(&gGttSkipped, 1, __ATOMIC_RELAXED);
+						} else {
+							routeIt = true;
+						}
 					} else {
 						__atomic_add_fetch(&gGttSkipNoFb, 1, __ATOMIC_RELAXED);
 						__atomic_add_fetch(&gGttSkipped, 1, __ATOMIC_RELAXED);
@@ -526,9 +615,97 @@ uint64_t wrapInitVRAMInfo(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uin
 uint64_t wrapEnableAllocations(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
 	dumpHWMem("enableAllocations", self);
 	auto r = reinterpret_cast<Fn6>(orgEnableAllocations)(self, b, c, d, e, f);
-	LOG("enableAllocations = %llx", r & 0xFF);
+	if ((r & 0xFF) && self) {
+		__atomic_store_n(&gHwMem, self, __ATOMIC_RELEASE);
+		if (gTotalFreeMemFn) {
+			uint64_t initFree = reinterpret_cast<uint64_t (*)(uint64_t)>(gTotalFreeMemFn)(self);
+			if (initFree && !__atomic_load_n(&gHwMemInitFree, __ATOMIC_RELAXED))
+				__atomic_store_n(&gHwMemInitFree, initFree, __ATOMIC_RELEASE);
+			LOG("enableAllocations = %llx (hwmem=%llx free=%llu MB)", r & 0xFF, self, initFree >> 20);
+		} else {
+			LOG("enableAllocations = %llx", r & 0xFF);
+		}
+	} else {
+		LOG("enableAllocations = %llx", r & 0xFF);
+	}
 	vmWatchStart();
 	return r;
+}
+
+// Opt-in Metal working-set budget override (`rmbworkingset=<512..8192>`, credit: Game-5040, GPL-2.0).
+void wrapPopulateAccelConfig(void *accel, void *cfg) {
+	reinterpret_cast<void (*)(void *, void *)>(orgPopulateAccelConfig)(accel, cfg);
+	if (!accel || !cfg)
+		return;
+	auto a = reinterpret_cast<uint8_t *>(accel);
+	auto c = reinterpret_cast<uint8_t *>(cfg);
+	if (c == a + 0xc88) {
+		__atomic_store_n(&gAmdAccel, reinterpret_cast<uint64_t>(a), __ATOMIC_RELEASE);
+		__atomic_store_n(&gOrigConfigVram, *reinterpret_cast<uint64_t *>(c + 0x20), __ATOMIC_RELEASE);
+	}
+	int wsMb = __atomic_load_n(&gWorkingSetMb, __ATOMIC_RELAXED);
+	if (wsMb >= 512 && wsMb <= 8192) {
+		*reinterpret_cast<uint64_t *>(c + 0x20) = static_cast<uint64_t>(wsMb) << 20;
+		LOG("workingset: populateAccelConfig cfg+0x20 %llu MB -> %d MB",
+		    __atomic_load_n(&gOrigConfigVram, __ATOMIC_RELAXED) >> 20, wsMb);
+	}
+}
+
+uint64_t wrapTotalTextureMemory(void *accel) {
+	uint64_t orig = reinterpret_cast<uint64_t (*)(void *)>(orgTotalTextureMemory)(accel);
+	int wsMb = __atomic_load_n(&gWorkingSetMb, __ATOMIC_RELAXED);
+	if (wsMb >= 512 && wsMb <= 8192) {
+		uint64_t bytes = static_cast<uint64_t>(wsMb) << 20;
+		return bytes > orig ? bytes : orig;
+	}
+	return orig;
+}
+
+void wrapSetDriverBundleNames(void *accel) {
+	reinterpret_cast<void (*)(void *)>(orgSetDriverBundleNames)(accel);
+	if (accel)
+		__atomic_store_n(&gAmdAccel, reinterpret_cast<uint64_t>(accel), __ATOMIC_RELEASE);
+}
+
+// Opt-in per-process AMD610MShim MetalPluginName redirect (`rmbqcshim=1`, credit: Game-5040, GPL-2.0):
+// Only redirects WindowServer so WebKit/Safari stay on stock AMDRadeonX6000MTLDriver (0 sandbox denies).
+inline OSObject *maybeShimProperty(const IORegistryEntry *self, const char *key) {
+	if (__builtin_expect(!key || !gQcShimWanted, 1))
+		return nullptr;
+	uint64_t amd = __atomic_load_n(&gAmdAccel, __ATOMIC_ACQUIRE);
+	if (__builtin_expect(!amd || reinterpret_cast<uint64_t>(self) != amd, 1))
+		return nullptr;
+	if (__builtin_expect(key[0] != 'M', 1))
+		return nullptr;
+	bool isName = !strcmp(key, "MetalPluginName");
+	bool isClass = !isName && !strcmp(key, "MetalPluginClassName");
+	if (!isName && !isClass)
+		return nullptr;
+	char pname[20] {};
+	proc_selfname(pname, sizeof(pname));
+	if (strncmp(pname, "WindowServer", 12) != 0)
+		return nullptr;
+	OSString *s = OSString::withCString(
+	    isName ? "../../../Library/GPUBundles/AMD610MShim" : "AMD610MShimDevice");
+	if (s) {
+		auto n = __atomic_add_fetch(&gQcShimWsHits, 1, __ATOMIC_RELAXED);
+		if (n <= 4)
+			LOG("qcshim: per-proc %s -> %s (WindowServer #%u)", key, s->getCStringNoCopy(), n);
+	}
+	return s;
+}
+
+OSObject *wrapCopyPropertyCStr(const IORegistryEntry *self, const char *key) {
+	if (OSObject *ov = maybeShimProperty(self, key))
+		return ov;
+	return reinterpret_cast<OSObject *(*)(const IORegistryEntry *, const char *)>(orgCopyPropertyCStr)(self, key);
+}
+
+OSObject *wrapCopyPropertySym(const IORegistryEntry *self, const OSSymbol *key) {
+	const char *k = key ? key->getCStringNoCopy() : nullptr;
+	if (OSObject *ov = maybeShimProperty(self, k))
+		return ov;
+	return reinterpret_cast<OSObject *(*)(const IORegistryEntry *, const OSSymbol *)>(orgCopyPropertySym)(self, key);
 }
 
 uint64_t wrapSetReservedVRAMOffset(uint64_t self, uint64_t off, uint64_t size, uint64_t d, uint64_t e, uint64_t f) {
@@ -1723,6 +1900,40 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
 		patcher.clearError();
 		LOG("submitscan: page-table census around the first user command buffer");
 	}
+	gTotalFreeMemFn = patcher.solveSymbol(index,
+		"__ZN26AMDRadeonX6000_AMDHWMemory15totalFreeMemoryEv", address, size);
+	patcher.clearError();
+	int argWs = 0;
+	if (PE_parse_boot_argn("rmbworkingset", &argWs, sizeof(argWs)) && argWs >= 512 && argWs <= 8192) {
+		gWorkingSetMb = argWs;
+		KernelPatcher::RouteRequest wsReqs[] {
+			{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator19populateAccelConfigEP13IOAccelConfig",
+			 wrapPopulateAccelConfig, orgPopulateAccelConfig},
+			{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator18totalTextureMemoryEv",
+			 wrapTotalTextureMemory, orgTotalTextureMemory},
+		};
+		bool wsOk = patcher.routeMultiple(index, wsReqs, arrsize(wsReqs), address, size);
+		patcher.clearError();
+		LOG("workingset: rmbworkingset=%d MB hooks %s", gWorkingSetMb, wsOk ? "installed" : "FAILED");
+	}
+	int argShim = 0;
+	if (PE_parse_boot_argn("rmbqcshim", &argShim, sizeof(argShim)) && argShim != 0 &&
+	    !checkKernelArgument("-rmbnoqcshim")) {
+		gQcShimWanted = 1;
+		KernelPatcher::RouteRequest bReq {
+			"__ZN42AMDRadeonX6000_AMDGFX10GraphicsAccelerator20setDriverBundleNamesEv",
+			wrapSetDriverBundleNames, orgSetDriverBundleNames};
+		patcher.routeMultiple(index, &bReq, 1, address, size);
+		patcher.clearError();
+		KernelPatcher::RouteRequest cpReqs[] {
+			{"__ZNK15IORegistryEntry12copyPropertyEPKc", wrapCopyPropertyCStr, orgCopyPropertyCStr},
+			{"__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbol", wrapCopyPropertySym, orgCopyPropertySym},
+		};
+		bool cpOk = patcher.routeMultiple(KernelPatcher::KernelID, cpReqs, arrsize(cpReqs));
+		patcher.clearError();
+		gQcShimApplied = cpOk ? 1 : 0;
+		LOG("qcshim: WindowServer-only AMD610MShim copyProperty hook %s", cpOk ? "installed" : "FAILED");
+	}
 	LOG("accel probes installed");
 }
 
@@ -1738,6 +1949,14 @@ void probeRouteIOAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 	int argWsDisp = 0;
 	if (PE_parse_boot_argn("rmbgttwsdisp", &argWsDisp, sizeof(argWsDisp)))
 		gGttWsDisp = argWsDisp ? 1 : 0;
+	int argWsVram = 1;
+	if (checkKernelArgument("-rmbnowsvram"))
+		gGttWsVram = 0;
+	else if (PE_parse_boot_argn("rmbgttwsvram", &argWsVram, sizeof(argWsVram)))
+		gGttWsVram = argWsVram ? 1 : 0;
+	int argWsCap = 180;
+	if (PE_parse_boot_argn("rmbgttwscap", &argWsCap, sizeof(argWsCap)) && argWsCap >= 64 && argWsCap <= 448)
+		gGttWsCapMb = argWsCap;
 	int argFlag = 0;
 	if (PE_parse_boot_argn("rmbgttpool", &argFlag, sizeof(argFlag)))
 		gGttPool = argFlag ? 1 : 0;
@@ -1761,6 +1980,12 @@ void probeRouteIOAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 		sysctl_register_oid(&sysctl__debug_rmb_gttoverflow);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_min_kb);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_ws_disp);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_ws_vram);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_ws_cap_mb);
+		sysctl_register_oid(&sysctl__debug_rmb_vram_free_mb);
+		sysctl_register_oid(&sysctl__debug_rmb_vram_used_mb);
+		sysctl_register_oid(&sysctl__debug_rmb_workingset_mb);
+		sysctl_register_oid(&sysctl__debug_rmb_qcshim_hits);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_pool);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_mapreuse);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_keepback);
@@ -1783,6 +2008,7 @@ void probeRouteIOAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_nofb);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_small);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_ws);
+		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_ws_vram);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_skip_back);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_need_zero);
 		sysctl_register_oid(&sysctl__debug_rmb_gtt_cpu_zeroes);
@@ -1812,8 +2038,8 @@ void probeRouteIOAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 	bool ok = patcher.routeMultiple(index, &req, 1, address, size);
 	patcher.clearError();
 	gGttHooked = (ok && gSysMemWithOptions) ? 1 : 0;
-	LOG("gttoverflow v2.5: IOAccelResource2::allocMemory %s (sysMemWithOpts=%d, flush=%d, prune=%d, mode=%d, minKb=%d, wsDisp=%d, pool=%d, mapReuse=%d, keepBack=%d, cpuZero=%d, pruneMaps=%d, gpuZero=%d, opts=%#x, wire=%d)",
+	LOG("gttoverflow v2.5+: IOAccelResource2::allocMemory %s (sysMemWithOpts=%d, flush=%d, prune=%d, mode=%d, minKb=%d, wsDisp=%d, wsVram=%d/%dMB, pool=%d, mapReuse=%d, keepBack=%d, cpuZero=%d, pruneMaps=%d, gpuZero=%d, opts=%#x, wire=%d)",
 	    ok ? "hooked" : "FAILED", gSysMemWithOptions != 0, gSysMemFlushCache != 0, gPruneOrphanedMaps != 0,
-	    gGttOverflow, gGttMinKb, gGttWsDisp, gGttPool, gGttMapReuse, gGttKeepBacking,
+	    gGttOverflow, gGttMinKb, gGttWsDisp, gGttWsVram, gGttWsCapMb, gGttPool, gGttMapReuse, gGttKeepBacking,
 	    gGttCpuZero, gGttPruneMaps, gGttGpuZero, gGttOpts, gGttWire);
 }

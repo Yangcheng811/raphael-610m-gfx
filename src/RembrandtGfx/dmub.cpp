@@ -239,8 +239,10 @@ void poll(void *, wait_result_t) {
 				return;
 			}
 		} else if (!want && !(cntl2 & 1) && released) {
-			// DAL reset the DMCUB (DCN 3.0 style): mirror it into CNTL2.
+			// DAL reset the DMCUB (DCN 3.0 style): mirror it into CNTL2 + DMUIF_SOFT_RESET (credit: Game-5040).
 			mmioWrite(DmcubCntl2, cntl2 | 1u);
+			mmioWrite(MmhubbubSoftReset, mmioRead(MmhubbubSoftReset) | 0x100u);
+			inboxReset();
 			LOG("dmub: +%u ms CNTL %x: DAL reset DMCUB, set CNTL2 soft reset", i, cntl);
 		}
 	}

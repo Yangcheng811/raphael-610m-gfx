@@ -564,7 +564,8 @@ struct BlRegs {
 	uint32_t cntl, period, refDiv1, refDiv2;
 };
 BlRegs gBlSaved;
-bool gNoFwBl, gPanelCntlInit, gLowPwm;
+bool gNoFwBl, gPanelCntlInit, gLowPwm, gNoBlOff;
+volatile bool gBlOff;
 bool cpuOwnsPwm() { return mmioRead(BlPwmPeriod) & 0xffff; }
 void dmubBacklight(uint32_t level);
 
@@ -622,8 +623,9 @@ void savePwrseq0() {
 	if (!pwrseqProgrammed(p.period, p.blCntl))
 		return;
 	gPsAlive = true;
-	if (gPs.period && !(p.cntl & 0x10))  // PANEL_PWRSEQ_TARGET_STATE off: a revive must not power the panel down
-		p.cntl = gPs.cntl;
+	// Never overwrite the saved ON snapshot with panel-off, BLON-off, or zero-duty state (credit: Game-5040).
+	if (gPs.period && (!(p.cntl & 0x10) || !(p.cntl & 1u) || !(p.blCntl & 0xffffu)))
+		return;
 	if (!gPs.period)
 		psDiagBoot();
 	if (!gPs.period)
@@ -858,6 +860,7 @@ void psWakeTick() {
 }
 
 void setBacklight(uint32_t level) {
+	gBlOff = false;
 	if (level > 0x10000)
 		level = 0x10000;
 	uint32_t minLevel = gLowPwm ? (0x10000 / 18) : (0x10000 / 10);
@@ -930,6 +933,38 @@ void setBacklight(uint32_t level) {
 		LOG("bl: level %x: BL_PWM_CNTL %x -> %x (period %x bits %u, pending polls %u, PsCntl %x)", level, cntl,
 		    mmioRead(BlPwmCntl), period, bits, n, mmioRead(PsCntl));
 	}
+}
+
+// True display/sleep backlight power-off (credit: Game-5040/gpumux-610m-macos, GPL-2.0):
+// Zero BL_PWM_CNTL duty + clear PANEL_BLON (PsCntl bit 0) while keeping bit 4 (panel VDD) on
+// so eDP link and instant wake stay intact. Opt-out: -rmbnobloff.
+void setBacklightOff(const char *why) {
+	if (gNoBlOff || !mmioAvailable())
+		return;
+	uint32_t per = mmioRead(BlPwmPeriod), cntl = mmioRead(BlPwmCntl), psBefore = mmioRead(PsCntl);
+	if (pwrseqProgrammed(per, cntl)) {
+		savePwrseq0();  // capture last ON state before zeroing duty/BLON
+		mmioWrite(BlPwmLock, mmioRead(BlPwmLock) | 1);
+		mmioWrite(BlPwmCntl, cntl & ~0xffffu);
+		mmioWrite(BlPwmLock, mmioRead(BlPwmLock) & ~1u);
+		uint32_t n = 0;
+		while ((mmioRead(BlPwmLock) & 0x100) && n++ < 1000)
+			IODelay(10);
+		constexpr uint32_t Pwrseq1Off = 0x6c;
+		uint32_t per1 = mmioRead(BlPwmPeriod + Pwrseq1Off), cntl1 = mmioRead(BlPwmCntl + Pwrseq1Off);
+		if (pwrseqProgrammed(per1, cntl1)) {
+			mmioWrite(BlPwmLock + Pwrseq1Off, mmioRead(BlPwmLock + Pwrseq1Off) | 1);
+			mmioWrite(BlPwmCntl + Pwrseq1Off, cntl1 & ~0xffffu);
+			mmioWrite(BlPwmLock + Pwrseq1Off, mmioRead(BlPwmLock + Pwrseq1Off) & ~1u);
+		}
+	}
+	if (psBefore != 0 && (psBefore & 1u))
+		mmioWrite(PsCntl, psBefore & ~1u);  // clear PANEL_BLON (bit 0) only; keep VDD (bit 4)
+	bool wasOff = gBlOff;
+	gBlOff = true;
+	if (!wasOff || (psBefore & 1u) || (cntl & 0xffffu))
+		LOG("bl: OFF (%s): BL_PWM_CNTL %x -> %x, PsCntl %x -> %x", why ? why : "?",
+		    cntl, mmioRead(BlPwmCntl), psBefore, mmioRead(PsCntl));
 }
 
 static bool anyOtgOn() {
@@ -1243,7 +1278,11 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
 					LOG("bl: passed ABM sub %x at [%x] (firmware owns the PWM)", (hdr >> 8) & 0xFF, s);
 			} else if (!gKeepAbm && (hdr & 0xFFFF) == 0x0242) {
 				vramWrite32(ring + s, hdr & ~0xFFFFu);
-				setBacklight(vramRead64(ring + s + 8) & 0xFFFFFFFF);
+				uint32_t abmLvl = vramRead64(ring + s + 8) & 0xFFFFFFFF;
+				if (!gNoBlOff && (abmLvl == 0 || gInSleepDown))
+					setBacklightOff("abm=0");
+				else
+					setBacklight(abmLvl);
 				if (sendLatePllPd(ring, s))
 					real++;
 				continue;
@@ -1354,9 +1393,15 @@ uint64_t inboxRing() {
 	return ((uint64_t)mmioRead(DmcubCw4OffHi) << 32 | mmioRead(DmcubCw4OffLo)) - fbBase;
 }
 
+bool gStallDumped;
+uint32_t gStallLastRp = ~0u;
+
 void inboxResetState() {
 	gAhead = 0;
 	gPanelCntlInit = false;
+	gDalWptr = ~0u;
+	gStallDumped = false;
+	gStallLastRp = ~0u;
 }
 
 bool dmubInject(const uint32_t *cmd, uint32_t *reply) {
@@ -1542,20 +1587,27 @@ void logTxDiag(uint32_t newWptr) {
 // hardware WPTR means the firmware is stuck on an earlier one. Once per boot: dump the last DAL
 // register accesses and the PHY A/B, DCCG, DIG1 and DMCUB state, to see what it is waiting for.
 void checkDmubStall() {
-	static bool dumped;
-	static uint32_t lastRp = ~0u;
 	static uint64_t sinceUs;
-	uint32_t rp = mmioRead(DmcubInbox1Rptr), wp = mmioRead(DmcubInbox1Wptr);
-	if (dumped || rp == wp)
+	uint32_t cntl = mmioRead(DmcubCntl), cntl2 = mmioRead(DmcubCntl2);
+	if (!(cntl & (1u << 16)) || (cntl & (1u << 17)) || (cntl2 & 1)) {
+		gStallLastRp = ~0u;
 		return;
-	if (rp != lastRp) {  // only a RPTR that hasn't moved for 200 ms counts (NO_WAIT cmds can trail)
-		lastRp = rp;
+	}
+	uint32_t rp = mmioRead(DmcubInbox1Rptr), wp = mmioRead(DmcubInbox1Wptr);
+	if (rp == wp) {
+		gStallLastRp = ~0u;
+		return;
+	}
+	if (gStallDumped)
+		return;
+	if (rp != gStallLastRp) {  // only a RPTR that hasn't moved for 200 ms counts (NO_WAIT cmds can trail)
+		gStallLastRp = rp;
 		sinceUs = nowUs();
 		return;
 	}
 	if (nowUs() - sinceUs < 200000)
 		return;
-	dumped = true;
+	gStallDumped = true;
 	uint64_t fbBase = (uint64_t)(mmioRead(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
 	uint64_t ring = ((uint64_t)mmioRead(DmcubCw4OffHi) << 32 | mmioRead(DmcubCw4OffLo)) - fbBase;
 	uint64_t a = vramRead64(ring + rp), b = vramRead64(ring + rp + 8);
@@ -1604,11 +1656,13 @@ void checkDmubStall() {
 		LOG("stall:   (header entry_count %u)", count);
 	}
 	dumpFwPhyState("stall");
-	static const uint32_t phyBlocks[] = {Seg2 + 0x2928, Seg2 + 0x2a00};  // RDPCSTX0 / RDPCSTX1
-	for (uint32_t base : phyBlocks)
-		for (uint32_t r = base; r < base + 0x48; r++)
-			if (!isPhyHole(r))
-				LOG("stall:   phy %x = %x", r, mmioRead(r));
+	if (phyPollOn()) {
+		static const uint32_t phyBlocks[] = {Seg2 + 0x2928, Seg2 + 0x2a00};  // RDPCSTX0 / RDPCSTX1
+		for (uint32_t base : phyBlocks)
+			for (uint32_t r = base; r < base + 0x48; r++)
+				if (!isPhyHole(r))
+					LOG("stall:   phy %x = %x", r, mmioRead(r));
+	}
 }
 
 uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint64_t e, uint64_t f) {
@@ -1619,36 +1673,54 @@ uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint
 		forceDomainsOn();
 		return 0;
 	}
+	// DAL resets DMCUB DCN 3.0-style: synchronously mirror CNTL2/DMUIF reset before WPTR=0 (credit: Game-5040).
+	if (r == DmcubCntl && (!(val & (1u << 16)) || (val & (1u << 17)))) {
+		if (!(mmioRead(DmcubCntl2) & 1)) {
+			if (gInboxLock)
+				IOLockLock(gInboxLock);
+			dmubResetForLoad();
+			if (gInboxLock)
+				IOLockUnlock(gInboxLock);
+		}
+	}
 	bool inboxLocked = false;
 	if (r == DmcubInbox1Wptr) {
 		if (gInboxLock) {
 			IOLockLock(gInboxLock);
 			inboxLocked = true;
 		}
-		checkDmubStall();
 		uint32_t v = val & 0xFFFFFFFF;
-		uint32_t real = dropPowerGating(gAhead ? gDalWptr : mmioRead(DmcubInbox1Wptr), v);
-		if (gAhead) {
-			uint32_t hwW = realignInbox(v);
+		uint32_t cntl = mmioRead(DmcubCntl), cntl2 = mmioRead(DmcubCntl2);
+		if (!(cntl & (1u << 16)) || (cntl & (1u << 17)) || (cntl2 & 1)) {
 			gDalWptr = v;
-			if (hwW != ~0u)
-				mmioWrite(DmcubInbox1Wptr, hwW);
-			IOLockUnlock(gInboxLock);
-			return 0;
+			gAhead = 0;
+			gStallLastRp = ~0u;
+		} else {
+			checkDmubStall();
+			uint32_t real = dropPowerGating(gAhead ? gDalWptr : mmioRead(DmcubInbox1Wptr), v);
+			if (gAhead) {
+				uint32_t hwW = realignInbox(v);
+				gDalWptr = v;
+				if (hwW != ~0u)
+					mmioWrite(DmcubInbox1Wptr, hwW);
+				if (inboxLocked)
+					IOLockUnlock(gInboxLock);
+				return 0;
+			}
+			gDalWptr = v;
+			if (!gNoHold && real == 0) {
+				static uint32_t logged;
+				if (logged++ < 20)
+					LOG("dmub-cmd: held NULL-only batch, DAL wptr %x, hw wptr %x", gDalWptr, mmioRead(DmcubInbox1Wptr));
+				if (inboxLocked)
+					IOLockUnlock(gInboxLock);
+				return 0;
+			}
+			retimerTxEnable(v);
+			logTxDiag(v);
+			if (rmbVerbose())
+				logInboxWrite(v);
 		}
-		gDalWptr = v;
-		if (!gNoHold && real == 0) {
-			static uint32_t logged;
-			if (logged++ < 20)
-				LOG("dmub-cmd: held NULL-only batch, DAL wptr %x, hw wptr %x", gDalWptr, mmioRead(DmcubInbox1Wptr));
-			if (inboxLocked)
-				IOLockUnlock(gInboxLock);
-			return 0;
-		}
-		retimerTxEnable(v);
-		logTxDiag(v);
-		if (rmbVerbose())
-			logInboxWrite(v);
 	}
 	uint32_t hw = remap(r, true);
 	auxDalTouch(hw);
@@ -3169,6 +3241,10 @@ IOReturn wrapGetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t *valu
 
 IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value) {
 	if (attr == AttrBklt && conn == 0 && isPanelFb(fb)) {
+		if (!gNoBlOff && value == 0) {
+			setBacklightOff("bklt=0");
+			return kIOReturnSuccess;
+		}
 		uint32_t v = value > BkltMax ? BkltMax : static_cast<uint32_t>(value);
 		gBrgt = (v * BrgtMax + BkltMax / 2) / BkltMax;
 		if (gBrgt == 0)
@@ -3179,10 +3255,18 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
 			lastVal = value;
 			LOG("bl: bklt set %lu", value);
 		}
+		if (!gNoBlOff && gInSleepDown) {
+			setBacklightOff("bklt-in-sleep");
+			return kIOReturnSuccess;
+		}
 		setBacklight(static_cast<uint32_t>((uint64_t)v * 0x10000 / BkltMax));
 		return kIOReturnSuccess;
 	}
 	if (attr == AttrBrgt && conn == 0 && isPanelFb(fb)) {
+		if (!gNoBlOff && value == 0) {
+			setBacklightOff("brgt=0");
+			return kIOReturnSuccess;
+		}
 		gBrgt = value > BrgtMax ? BrgtMax : static_cast<uint32_t>(value);
 		if (gBrgt == 0)
 			gBrgt = 1;
@@ -3191,6 +3275,10 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
 		if (value != lastVal && logged++ < 1000) {
 			lastVal = value;
 			LOG("bl: brgt set %lu", value);
+		}
+		if (!gNoBlOff && gInSleepDown) {
+			setBacklightOff("brgt-in-sleep");
+			return kIOReturnSuccess;
 		}
 		setBacklight(static_cast<uint32_t>((uint64_t)gBrgt * 0x10000 / BrgtMax));
 		return kIOReturnSuccess;
@@ -3314,8 +3402,8 @@ bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *s
 		const char *name = sym->getCStringNoCopy();
 		if (panel == gProbePanel && name && !strcmp(name, "brightness-probe") && val <= 1) {
 			const uint32_t original = val;
-			if (gProbeFloor && !val && !gPanelOffOk && !gEdpOffDone && mmioAvailable() &&
-			    (mmioRead(Otg0Control) & 1) && (mmioRead(Dp0VidStream) & 1)) {
+			if (gProbeFloor && !val && !gPanelOffOk && !gEdpOffDone && !gInSleepDown && !gBlOff &&
+			    mmioAvailable() && (mmioRead(Otg0Control) & 1) && (mmioRead(Dp0VidStream) & 1)) {
 				val = 1;
 				gProbeClamped++;
 			}
@@ -3333,7 +3421,7 @@ bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *s
 			auto getDsyp = reinterpret_cast<uint16_t (*)(IOService *)>(vt[0x8d8 / sizeof(void *)]);
 			auto setDsyp = reinterpret_cast<void (*)(IOService *, uint16_t)>(vt[0x8d0 / sizeof(void *)]);
 			uint16_t cur = getDsyp(panel);
-			if (cur != 2) {
+			if (cur != 2 && (gNoBlOff || (!gBlOff && !gInSleepDown))) {
 				setDsyp(panel, 2);
 				LOG("bl: AppleIntelPanelA::doIntegerSet(%s=%u): dsyp %u -> 2", name, val, cur);
 			}
@@ -3342,7 +3430,47 @@ bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *s
 	return reinterpret_cast<PanelDoIntSetFn>(orgPanelDoIntSet)(panel, params, sym, val);
 }
 
+// eDP FEC/DSC capability filter (credit: Game-5040/gpumux-610m-macos, GPL-2.0):
+// Internal eDP (kAGDCPortCapability bit 17 = 0x20000):
+//   - `-rmbkeepdsc`: clears ONLY bit 10 (0x0400 FEC) while preserving bit 12 (0x1000 DSC),
+//     allowing 240 Hz eDP DSC while avoiding displaypolicyd's S0ix wake "FEC not running" flash.
+//   - `-rmbnofecdsc`: clears both bit 10 & bit 12 (0x1400) for uncompressed non-DSC eDP panels.
+//   - Default (neither flag): untouched (preserves stock 240 Hz DSC+FEC behavior).
+mach_vm_address_t orgGetPortCap;
+uint32_t gEdpCapClearMask;
+uint32_t wrapGetPortCap(uint64_t self, uint32_t port, uint8_t *cap) {
+	using Fn = uint32_t (*)(uint64_t, uint32_t, uint8_t *);
+	uint32_t r = reinterpret_cast<Fn>(orgGetPortCap)(self, port, cap);
+	if (r == 0 && cap && gEdpCapClearMask) {
+		auto *flags = reinterpret_cast<uint32_t *>(cap + 8);
+		uint32_t old = *flags;
+		if ((old & 0x20000u) && (old & gEdpCapClearMask)) {
+			*flags = old & ~gEdpCapClearMask;
+			static uint32_t logged = 0;
+			if (logged++ < 4)
+				LOG("agdc: port %u eDP cap 0x%x -> 0x%x (cleared 0x%x)", port, old, *flags, gEdpCapClearMask);
+		}
+	}
+	return r;
+}
+
 }  // namespace
+
+void backlightSetPower(bool on, const char *why) {
+	if (gNoBlOff || !mmioAvailable())
+		return;
+	if (!on) {
+		setBacklightOff(why);
+		return;
+	}
+	uint32_t psCntl = mmioRead(PsCntl);
+	if (gBlOff || (psCntl != 0 && (psCntl & 1u) == 0)) {
+		uint32_t brgt = currentBrightness();
+		setBacklight(static_cast<uint32_t>((uint64_t)brgt * 0x10000 / BrgtMax));
+		LOG("bl: ON (%s): restored brgt=%u BL_PWM_CNTL=%x PsCntl=%x", why ? why : "?",
+		    brgt, mmioRead(BlPwmCntl), mmioRead(PsCntl));
+	}
+}
 
 void displayRouteBacklight(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	gProbeFloor = checkKernelArgument("-rmbprobefloor") ? 1 : 0;
@@ -3390,6 +3518,7 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
 	gNoRevive = checkKernelArgument("-rmbnorevive");
 	gFwAbmSet = checkKernelArgument("-rmbfwabmset");
 	gLowPwm = checkKernelArgument("-rmblowpwm");
+	gNoBlOff = checkKernelArgument("-rmbnobloff");
 	gPsWatchOn = checkKernelArgument("-rmbpswatch");
 	if (!gInboxLock)
 		gInboxLock = IOLockAlloc();
@@ -3530,6 +3659,23 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
 		if (!patcher.routeMultiple(index, &ccReq, 1, address, size))
 			LOG("fbpath: connectionChange hook FAILED (err %d)", patcher.getError());
 		patcher.clearError();
+	}
+	if (!checkKernelArgument("-rmbkeepfec")) {
+		if (checkKernelArgument("-rmbkeepdsc"))
+			gEdpCapClearMask = 0x0400u;
+		else if (checkKernelArgument("-rmbnofecdsc"))
+			gEdpCapClearMask = 0x1400u;
+		if (gEdpCapClearMask) {
+			KernelPatcher::RouteRequest capReq {
+				"__ZNK30AMDRadeonX6000_AmdAgdcServices21getCapabilitiesOfPortEjP20AGDCPortCapability_t",
+				wrapGetPortCap, orgGetPortCap};
+			if (!patcher.routeMultiple(index, &capReq, 1, address, size))
+				LOG("agdc: getCapabilitiesOfPort hook FAILED (err %d)", patcher.getError());
+			else
+				LOG("agdc: getCapabilitiesOfPort eDP clear mask 0x%x installed (%s)",
+				    gEdpCapClearMask, gEdpCapClearMask == 0x0400u ? "FEC-only, DSC kept" : "FEC+DSC");
+			patcher.clearError();
+		}
 	}
 	if (!checkKernelArgument("-rmbnopresdiag")) {
 		gPresMeta = reinterpret_cast<const OSMetaClass *>(

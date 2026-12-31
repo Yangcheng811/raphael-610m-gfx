@@ -117,6 +117,8 @@ static uint64_t wrap_vbs_hw_init(uint64_t vbs, uint64_t b, uint64_t c, uint64_t 
 static uint64_t wrap_psp_power_up_event(uint64_t psp, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
 	if (gWakePost) {
 		gWakePost = false;
+		if (checkKernelArgument("-rmballowgfxoff"))
+			smuDisallowGfxOff("wake-psp");
 		vramCrcStep("wake start");
 		uint32_t before = mmioRead(0x63db);
 		if (checkKernelArgument("-rmbnowakepost") || !gVbs || !org_vbs_post) {
@@ -1113,8 +1115,10 @@ static bool gDevidLogged, gRevisionLogged;
 // 24H32's TTL checks both device ID and PCI revision before software init. This RedmiBook
 // reports revision 02, absent from Navi 23's table; its c7 row has the same capability payload
 // as the other Navi 23 rows. Keep the existing identity consistent across config-read widths.
+// Support Raphael 610M (0x164e), Fire Range 610M (0x13c0, Ryzen 9000HX; credit: Game-5040),
+// and Rembrandt 680M (0x1681).
 static bool isTargetGpu(uint16_t devid) {
-	return devid == 0x164e || devid == 0x1681;
+	return devid == 0x164e || devid == 0x13c0 || devid == 0x1681;
 }
 
 static uint32_t rembrandtPciRevision(void *dev, uint64_t off, uint32_t value) {
@@ -1149,7 +1153,7 @@ static uint16_t wrapPciRead16(void *dev, uint64_t off) {
 
 static uint32_t wrapPciRead32(void *dev, uint64_t off) {
 	auto v = FunctionCast(wrapPciRead32, orgPciRead32)(dev, off);
-	if (off == kIOPCIConfigVendorID && (v == 0x164e1002 || v == 0x16811002)) {
+	if (off == kIOPCIConfigVendorID && (v == 0x164e1002 || v == 0x13c01002 || v == 0x16811002)) {
 		if (!gDevidLogged)
 			gDevidLogged = true, LOG("pcidevid: config read32 %08x -> 73ff1002", v);
 		v = 0x73ff1002;
